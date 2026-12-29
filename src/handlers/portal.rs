@@ -413,9 +413,7 @@ mod tests {
         let token = format!("{NAME}={}", sign("member", "test", 1));
         assert_eq!(verify(&token, "test", 900).as_deref(), Some("member"));
         assert!(verify(&token, "test", 901).is_none());
-        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join(format!("budget-test-{}.json", std::process::id()));
+        let file = std::env::temp_dir().join(format!("budget-test-{}.json", std::process::id()));
         let mut f = std::fs::File::create_new(&file).unwrap();
         serde_json::to_writer(&mut f,&json!({"version":1,"updated":1000,"unit":1000,"people":{
             "subject":[{"label":"active","end":1200,"limit":400,"balance":250,"state":"active"},{"label":"past","end":1050,"limit":30,"balance":10,"state":"active"}],
