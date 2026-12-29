@@ -167,7 +167,9 @@ pub async fn run(host: &HostClient, config: &Config, now: i64) -> Result<(), Plu
         .await?
         .unwrap_or_default();
     let mut identities = BTreeMap::new();
+    let mut facts = Vec::new();
     if !index.pools.is_empty() {
+        facts = crate::handlers::management::accounts(host).await?;
         let mut cursor = None;
         loop {
             let payload = serde_json::to_vec(&AuthListRequest {
@@ -197,7 +199,18 @@ pub async fn run(host: &HostClient, config: &Config, now: i64) -> Result<(), Plu
         let (Some(mut pool), rev) = host.read::<Pool>("pools", id).await? else {
             continue;
         };
-        let mut changed = false;
+        let epochs = crate::handlers::management::group_accounts(&facts, &pool.provider_id, id)
+            .map(|account| {
+                let epoch = pool
+                    .account_epochs
+                    .get(account)
+                    .cloned()
+                    .unwrap_or_else(|| "1".into());
+                (account.clone(), epoch)
+            })
+            .collect();
+        let mut changed = pool.account_epochs != epochs;
+        pool.account_epochs = epochs;
         let mut markers = Vec::new();
         for (account, epoch) in &mut pool.account_epochs {
             let Some((identity, plan)) = identities.get(account) else {

@@ -1,8 +1,8 @@
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
     call::host::{
-        self, AffinityLookupRequest, AffinityLookupResult, StateGetRequest, StateGetResult,
-        StatePutRequest, StatePutResult,
+        self, AffinityLookupRequest, AffinityLookupResult, StateDeleteRequest, StateDeleteResult,
+        StateGetRequest, StateGetResult, StatePutRequest, StatePutResult,
     },
     client::{HostClient, SessionError},
 };
@@ -39,6 +39,7 @@ pub trait PolicyStore {
         .await
     }
     async fn put(&self, request: StatePutRequest) -> Result<u64, PluginFault>;
+    async fn delete(&self, request: StateDeleteRequest) -> Result<bool, PluginFault>;
     async fn affinity(&self, provider: &str, key: &str) -> Result<Option<String>, PluginFault>;
 }
 
@@ -91,6 +92,11 @@ impl PolicyStore for HostClient {
         Ok(result.version)
     }
 
+    async fn delete(&self, request: StateDeleteRequest) -> Result<bool, PluginFault> {
+        let result: StateDeleteResult = metadata(self, host::STATE_DELETE, request).await?;
+        Ok(result.deleted)
+    }
+
     async fn affinity(&self, provider: &str, key: &str) -> Result<Option<String>, PluginFault> {
         let result: AffinityLookupResult = metadata(
             self,
@@ -141,6 +147,20 @@ impl PolicyStore for MemoryStore {
         let version = current.map_or(1, |v| v + 1);
         records.insert(key, (request.value, version));
         Ok(version)
+    }
+
+    async fn delete(&self, request: StateDeleteRequest) -> Result<bool, PluginFault> {
+        let mut records = self.records.borrow_mut();
+        let key = (request.namespace, request.key);
+        let current = records.get(&key).map(|(_, version)| *version);
+        if current != Some(request.expected_version) {
+            return Err(PluginFault::new(
+                ErrorCode::Conflict,
+                "state version conflict",
+            ));
+        }
+        records.remove(&key);
+        Ok(true)
     }
 
     async fn affinity(&self, _: &str, _: &str) -> Result<Option<String>, PluginFault> {

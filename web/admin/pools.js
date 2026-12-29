@@ -1,11 +1,11 @@
 const modes = {quota_percent:'周额度百分比', usd_rolling_7d:'滚动 7 天 USD', unlimited:'不限额'}
 const types = {exclusive:'独享', single_carpool:'单号拼车', weighted_multi:'多号加权'}
 
-function poolEditor(id) {
+function poolEditor(id, selectedGroup) {
   const p = data.pools[id] ?? {}
   modal(id ? '编辑拼车池' : '新建拼车池', form => {
     const groups = data.overview.unbound_groups
-    const group = id ? null : field(form, 'CPR 分组', null,
+    const group = id ? null : field(form, 'CPR 分组', selectedGroup,
       groups.map(g => [g.group_id, g.provider_id + ' · ' + g.account_names.join(' / ')]))
     const name = field(form, '池名', p.display_name)
     name.placeholder = '留空自动使用账号名'
@@ -18,11 +18,8 @@ function poolEditor(id) {
     const hint = field(advanced(form), '选择偏好', p.selection_hint)
     return () => {
       const provider = id ? p.provider_id : groups[group.selectedIndex].provider_id
-      const epochs = id ? p.account_epochs : Object.fromEntries(data.accounts
-        .filter(a => a.provider_id === provider && a.group_ids.includes(group.value))
-        .map(a => [a.account_id, '1']))
       return save('pools', id ?? group.value, {
-        ...p, provider_id: provider, display_name: name.value.trim(), account_epochs: epochs,
+        ...p, provider_id: provider, display_name: name.value.trim(), account_epochs: p.account_epochs ?? {},
         metering_mode: meter.value, pool_topology: type.value, allow_backup_lend: lend.checked,
         default_account_prior_usd: prior.valueAsNumber, selection_hint: hint.value.trim() || null
       })
@@ -35,6 +32,16 @@ function poolsView() {
   const available = data.overview.unbound_groups.length
   btn(top, '+ 新建拼车池', () => poolEditor(), 'primary').disabled = !available
   el(top, 'small', available ? available + ' 个分组待纳管' : '暂无未纳管分组')
+  if (available) {
+    const pending = el(panel, 'article')
+    el(pending, 'h2', '待纳管分组')
+    for (const group of data.overview.unbound_groups) {
+      const line = row(pending)
+      pill(line, group.provider_id, 'info')
+      el(line, 'span', group.account_names.join(' / '), 'grow')
+      btn(line, '启用为拼车池', () => poolEditor(null, group.group_id), 'primary')
+    }
+  }
   for (const [id,p] of entries(data.overview.pool_stats)) {
     const card = el(panel, 'article')
     const header = el(card, 'header')
@@ -72,6 +79,7 @@ function poolsView() {
     const tip = total > 100 ? ' · 超额分配' : total < 100 ? ' · 未分满' : ''
     pill(summary, '总份额 ' + pct(total) + tip, total > 100 ? 'error' : total < 100 ? 'warn' : 'good')
     for (const [key,m] of entries(data.members)) {
+      if (!data.overview.member_balances[key].host_exists) continue
       const policy = m.provider_policies[p.provider_id]
       if (policy?.primary_pool_id !== id) continue
       const update = patch => save('members', key, {...m, provider_policies: {
@@ -79,6 +87,7 @@ function poolsView() {
       }})
       const line = row(card)
       el(line, 'span', m.display_name, 'grow')
+      if (!m.enabled) pill(line, '已停用（不计份额）')
       if (policy.is_owner) pill(line, '车主', 'info')
       if (policy.temporary_relax_until_ms > Date.now()) pill(line, '不限至 ' + date(policy.temporary_relax_until_ms), 'warn')
       const share = field(line, '份额 %', policy.share_percent, 'number')

@@ -66,11 +66,12 @@ function providerFields(form, provider, pools, policy) {
 
 function memberFields(form, id, m) {
   const top = row(form)
-  const keys = data.overview.unmanaged_keys
-  const key = id ? null : field(top, '待纳管密钥', null, keys.map(k => [k.id,k.name + (k.enabled ? '' : ' · 禁用')]))
-  const name = field(top, '成员名', m.display_name ?? keys[0]?.name)
+  const hostName = data.overview.member_balances[id]?.host_name
+  const name = field(top, '成员名', m.display_name)
   name.required = true
-  if (key) key.onchange = () => { name.value = keys[key.selectedIndex].name }
+  if (hostName && hostName !== m.display_name) {
+    btn(top, '同步 CPR 名称', () => { name.value = hostName })
+  }
   const enabled = field(top, '启用成员', m.enabled ?? true, 'checkbox')
   const pools = entries(data.overview.pool_stats)
   const providers = new Map()
@@ -111,7 +112,7 @@ function memberFields(form, id, m) {
     }
     const line_grants = {...m.line_grants}
     for (const [key, read] of grants) line_grants[key] = read()
-    return save('members', id ?? key.value, {
+    return save('members', id, {
       ...m, enabled: enabled.checked, display_name: name.value.trim(), provider_policies, line_grants,
       budget_subject: subject.value.trim() || null,
       fast_policy: {allowed: allowed.checked, mode: mode.value, until_ms: mode.value === 'timed' ? timestamp(until) : null}
@@ -119,14 +120,29 @@ function memberFields(form, id, m) {
   }
 }
 
+function removeMember(id, m, title) {
+  modal(title, form => {
+    el(form, 'p', '确认移除「' + m.display_name + '」的拼车策略和线路授权？此操作不会删除 CPR 密钥。')
+    return async () => {
+      await api('members', {id, version: m.version, value: {delete: true}})
+      state.expanded = null
+    }
+  }, '确认' + title)
+}
+
 function membersView() {
-  const {alerts, member_balances} = data.overview
-  if (Object.values(alerts).some(n => n > 0)) {
+  const {alerts, member_balances, unmanaged_keys, pool_stats} = data.overview
+  const unbound = new Map(data.overview.unbound_groups.map(g => [g.group_id, g.account_names.join(' / ') + '（待纳管）']))
+  if (alerts.billing_pending_count || alerts.missing_price_count || alerts.deleted_member_count || alerts.unbound_group_count) {
     const strip = el(panel, 'div', null, 'row alerts')
     for (const [count, label, action] of [
       [alerts.billing_pending_count, '待结算', () => switchTab(3, '#pending')],
       [alerts.missing_price_count, '缺价或待核验', () => { state.priceSearch = ''; switchTab(3, '#prices') }],
-      [alerts.unmanaged_key_count, '未纳管密钥', () => modal('纳管成员', form => memberFields(form, null, {}), '保存策略')],
+      [alerts.deleted_member_count, '待清理已删成员', () => {
+        search.value = state.memberSearch = ''
+        draw()
+        $('#deleted')?.scrollIntoView({block: 'start'})
+      }],
       [alerts.unbound_group_count, '未纳管分组', () => switchTab(1)]
     ]) if (count) btn(strip, label + ' · ' + count, action, 'warn')
   }
@@ -135,16 +151,63 @@ function membersView() {
   search.placeholder = '搜索成员或池名'
   search.value = state.memberSearch
   const body = grid(panel, ['成员','开通模型与额度','当前余量','加速与 Fast','状态'])
+  function expandable(id, m) {
+    const open = state.expanded === id
+    const tr = el(body, 'tr', null, open ? 'member open' : 'member')
+    tr.onclick = () => { state.expanded = open ? null : id; draw() }
+    btn(el(tr, 'td'), (open ? '▾ ' : '▸ ') + m.display_name, tr.onclick, 'name').setAttribute('aria-expanded', open)
+    if (open) {
+      const cell = el(el(body, 'tr'), 'td', null, 'expanded')
+      cell.colSpan = 5
+      const form = el(cell, 'form')
+      actions(form, '保存策略', memberFields(form, id, m), tr.onclick)
+      if (m.version != null) {
+        btn(form.lastElementChild, '移除拼车策略', () => removeMember(id, m, '移除拼车策略'), 'error')
+      }
+    }
+    return tr
+  }
   function draw() {
     body.replaceChildren()
-    for (const [id,m] of entries(data.members)) {
-      const providers = entries(member_balances[id].providers)
-      const names = [m.display_name, ...providers.flatMap(([,p]) => [p.primary_pool_name, ...p.backup_pool_names])]
-      if (!names.some(s => s.toLowerCase().includes(state.memberSearch.trim().toLowerCase()))) continue
-      const open = state.expanded === id
-      const tr = el(body, 'tr', null, open ? 'member open' : 'member')
-      tr.onclick = () => { state.expanded = open ? null : id; draw() }
-      btn(el(tr, 'td'), (open ? '▾ ' : '▸ ') + m.display_name, tr.onclick, 'name').setAttribute('aria-expanded', open)
+    const query = state.memberSearch.trim().toLowerCase()
+    const matches = name => name?.toLowerCase().includes(query)
+    for (const key of unmanaged_keys) {
+      const names = key.groups.map(id => pool_stats[id]?.display_name ?? unbound.get(id) ?? '待纳管分组')
+      if (!matches(key.name) && !names.some(matches)) continue
+      const policies = {}
+      for (const id of key.groups) {
+        const pool = pool_stats[id]
+        if (pool) policies[pool.provider_id] ??= {primary_pool_id: id}
+      }
+      const tr = expandable(key.id, {display_name: key.name, provider_policies: policies})
+      pill(tr.firstElementChild, '待配置份额', 'warn')
+      el(tr, 'td', names.join(' / ') || '未绑定分组')
+      el(tr, 'td', '—')
+      el(tr, 'td', '—')
+      pill(el(tr, 'td'), key.enabled ? 'CPR 已启用' : 'CPR 已停用', key.enabled ? 'good' : '')
+    }
+    const configured = entries(data.members).sort(([a],[b]) =>
+      Number(member_balances[b].host_exists) - Number(member_balances[a].host_exists))
+    let firstDeleted = true
+    for (const [id,m] of configured) {
+      const host = member_balances[id]
+      const providers = entries(host.providers)
+      const names = [m.display_name, host.host_name, ...providers.flatMap(([,p]) => [p.primary_pool_name, ...p.backup_pool_names])]
+      if (!names.some(matches)) continue
+      if (!host.host_exists) {
+        const tr = el(body, 'tr')
+        if (firstDeleted) tr.id = 'deleted'
+        firstDeleted = false
+        el(tr, 'td', m.display_name)
+        el(tr, 'td', providers.map(([,p]) => p.primary_pool_name).join(' / ')).colSpan = 2
+        pill(el(tr, 'td'), '已在 CPR 删除', 'error')
+        btn(el(tr, 'td'), '清理记录', () => removeMember(id, m, '清理记录'), 'error')
+        continue
+      }
+      const tr = expandable(id, m)
+      if (host.host_name && host.host_name !== m.display_name) {
+        el(tr.firstElementChild, 'small', 'CPR 现名：' + host.host_name)
+      }
       const models = el(tr, 'td')
       const amounts = el(tr, 'td')
       for (const [provider,p] of providers) {
@@ -153,7 +216,7 @@ function membersView() {
         el(group, 'span', p.primary_pool_name + ' · ' + (p.is_owner ? '车主' : pct(p.share_percent)))
         if (p.relax_active) pill(group, '临时不限', 'warn')
         if (p.backup_active) pill(group, '使用备用池', 'warn')
-        if (p.remaining_percent == null) el(amounts, 'div', usd(p.remaining_usd))
+        if (p.remaining_percent == null) el(amounts, 'div', provider + ' · 不限')
         else bar(amounts, p.remaining_percent, usd(p.remaining_usd) + ' · ' + pct(p.remaining_percent), p.remaining_usd <= 0)
       }
       const access = row(el(tr, 'td'))
@@ -166,13 +229,8 @@ function membersView() {
       }
       const status = el(tr, 'td')
       pill(status, m.enabled ? '启用' : '禁用', m.enabled ? 'good' : '')
+      if (!host.host_enabled) pill(status, 'CPR 已停用')
       if (m.billing_pending.length) pill(status, '待结算', 'error')
-      if (open) {
-        const cell = el(el(body, 'tr'), 'td', null, 'expanded')
-        cell.colSpan = 5
-        const form = el(cell, 'form')
-        actions(form, '保存策略', memberFields(form, id, m), tr.onclick)
-      }
     }
     if (!body.children.length) el(el(body, 'tr'), 'td', '暂无匹配成员').colSpan = 5
   }

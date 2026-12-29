@@ -4,7 +4,7 @@
   "name": "carpool-plus",
   "displayName": "拼车策略与账本",
   "description": "拼车成员、线路和账号池策略",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "Apache-2.0",
   "engines": { "codex-proxy-rs": ">=3.70.0, <4.0.0" },
   "main": "bin/cpr-carpool-plus",

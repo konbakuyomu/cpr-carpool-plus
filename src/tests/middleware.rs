@@ -38,6 +38,9 @@ struct Host {
     io: DuplexStream,
     id: u64,
     member: Value,
+    keys: Vec<Value>,
+    accounts: Vec<Value>,
+    fail_second_page: bool,
     lines: Value,
     offline: bool,
     verified: usize,
@@ -95,6 +98,15 @@ impl Host {
             at: crate::handlers::now_ms() - 1000,
             id: 1,
             member: member(),
+            keys: vec![
+                json!({"id":"k","name":"已登记","enabled":true}),
+                json!({"id":"new","name":"待登记","enabled":true}),
+            ],
+            accounts: vec![
+                json!({"account_id":"one","name":"甲","provider_id":"p","group_ids":["a","z"],"enabled":true,"updated_at_ms":1}),
+                json!({"account_id":"two","name":"乙","provider_id":"p","group_ids":["b","d"],"enabled":true,"updated_at_ms":1}),
+            ],
+            fail_second_page: false,
             lines: lines(),
             offline: false,
             verified: 0,
@@ -207,6 +219,18 @@ impl Host {
                             .unwrap();
                             continue;
                         }
+                        "host.state.delete" => {
+                            let k = (
+                                params["namespace"].as_str().unwrap().to_string(),
+                                params["key"].as_str().unwrap().to_string(),
+                            );
+                            let (_, rev) = self.records.remove(&k).unwrap();
+                            assert_eq!(params["expected_version"], rev);
+                            if k.0 == "members" && k.1 == "k" {
+                                self.member = Value::Null;
+                            }
+                            json!({"deleted":true})
+                        }
                         "host.state.put" => {
                             let k = (
                                 params["namespace"].as_str().unwrap().to_string(),
@@ -236,10 +260,7 @@ impl Host {
                             .unwrap();
                             continue;
                         }
-                        "host.keys.list" => json!({"keys":[
-                            {"id":"k","name":"已登记","enabled":true},
-                            {"id":"new","name":"待登记","enabled":true}
-                        ]}),
+                        "host.keys.list" => json!({"keys":self.keys}),
                         "host.data.accounts.list"
                         | "host.data.keys.get"
                         | "host.data.quota.details"
@@ -247,12 +268,35 @@ impl Host {
                             let reset = self.at + crate::ledger::WEEK;
                             let query: Value = serde_json::from_slice(&frame.payload).unwrap();
                             let data = if method.ends_with("accounts.list") {
-                                json!({"schema_version":1,"accounts":[
-                                    {"account_id":"one","name":"甲","provider_id":"p","group_ids":["a","z"],"enabled":true,"updated_at_ms":1},
-                                    {"account_id":"two","name":"乙","provider_id":"p","group_ids":["b","d"],"enabled":true,"updated_at_ms":1}
-                                ]})
+                                if query["cursor"].is_null() && self.accounts.len() > 1 {
+                                    json!({"schema_version":1,"accounts":self.accounts[..1],"next_cursor":"second"})
+                                } else if query["cursor"] == "second" {
+                                    if self.fail_second_page {
+                                        write_frame(
+                                            &mut self.io,
+                                            &Frame::control(Message::Error {
+                                                id,
+                                                error: PluginFault::new(
+                                                    ErrorCode::Fault,
+                                                    "account page unavailable",
+                                                ),
+                                            }),
+                                        )
+                                        .await
+                                        .unwrap();
+                                        continue;
+                                    }
+                                    json!({"schema_version":1,"accounts":self.accounts[1..]})
+                                } else {
+                                    json!({"schema_version":1,"accounts":self.accounts})
+                                }
                             } else if method.ends_with("keys.get") {
-                                json!({"schema_version":1,"client_key_id":query["client_key_id"],"enabled":true,"group_ids":["a"]})
+                                let key = self
+                                    .keys
+                                    .iter()
+                                    .find(|k| k["id"] == query["client_key_id"])
+                                    .unwrap();
+                                json!({"schema_version":1,"client_key_id":key["id"],"enabled":key["enabled"],"group_ids":["a"]})
                             } else if method.ends_with("details") && query["account_id"] != "one" {
                                 Value::Null
                             } else if method.ends_with("details") {
@@ -372,6 +416,9 @@ impl Host {
                         _ => panic!("unexpected callback {method}"),
                     };
                     Frame::control(Message::Result { id, result })
+                }
+                Message::Error { error, .. } if self.fail_second_page => {
+                    return json!({"error":error.message});
                 }
                 Message::Error { error, .. } => panic!("SDK error {error:?}"),
                 other => panic!("unexpected frame {other:?}"),
@@ -886,11 +933,138 @@ async fn portal_fast_permissions_timer_and_audit() {
 }
 
 #[tokio::test]
-async fn management_overview() {
+async fn reconcile_group_accounts_only_after_complete_read() {
     let mut host = Host::start().await;
+    let key = ("pools".into(), "a".into());
+    let mut policy = pool("one");
+    policy["account_epochs"] = json!({"one":"7","left":"4"});
+    host.records.insert(key.clone(), (policy, 3));
     host.records.insert(
         ("ledgers".into(), "index".into()),
-        (json!({"pools":["a","b"],"members":["k"]}), 1),
+        (json!({"pools":["a"],"members":[]}), 1),
+    );
+    host.accounts[1]["group_ids"] = json!(["a"]);
+    host.accounts
+        .push(json!({"account_id":"other","name":"丙","provider_id":"q",
+        "group_ids":["a"],"enabled":true,"updated_at_ms":1}));
+    host.fail_second_page = true;
+    let failure = host.call(Stage::Maintenance, json!({}), &[]).await;
+    assert!(
+        failure["error"]
+            .as_str()
+            .unwrap()
+            .contains("account page unavailable")
+    );
+    assert_eq!(
+        host.records[&key].0["account_epochs"],
+        json!({"one":"7","left":"4"})
+    );
+    assert_eq!(host.records[&key].1, 3);
+    host.fail_second_page = false;
+    for _ in 0..2 {
+        host.call(Stage::Maintenance, json!({}), &[]).await;
+        assert_eq!(
+            host.records[&key].0["account_epochs"],
+            json!({"one":"7","two":"1"})
+        );
+        assert_eq!(host.records[&key].0["version"], 2);
+        assert_eq!(host.records[&key].1, 4);
+    }
+}
+
+#[tokio::test]
+async fn pool_save_uses_live_group() {
+    let mut host = Host::start().await;
+    host.accounts[1]["group_ids"] = json!(["a"]);
+    host.accounts
+        .push(json!({"account_id":"other","name":"丙","provider_id":"q",
+        "group_ids":["a"],"enabled":true,"updated_at_ms":1}));
+    let mut policy = pool("one");
+    policy["account_epochs"] = json!({"one":"9","left":"2","other":"3"});
+    let edit = json!({"request":{"method":"POST","path":"api/pools","query":"","content_type":"application/json"},
+        "edit":{"id":"a","version":1,"value":policy}});
+    assert_eq!(host.call(Stage::Management, edit, &[]).await["status"], 200);
+    let saved = &host.records[&("pools".into(), "a".into())].0;
+    assert_eq!(saved["account_epochs"], json!({"one":"9","two":"1"}));
+    assert_eq!(saved["version"], 2);
+    assert_eq!(
+        host.records[&("ledgers".into(), "epoch.one".into())].0["epoch"],
+        "9"
+    );
+}
+
+#[tokio::test]
+async fn member_delete_checks_version_and_preserves_audit_names() {
+    let mut host = Host::start().await;
+    let key = ("members".into(), "old".into());
+    let index = ("ledgers".into(), "index".into());
+    host.records.insert(key.clone(), (member(), 7));
+    host.records.insert(
+        index.clone(),
+        (json!({"members":["k","old"],"pools":["a"]}), 3),
+    );
+    let now = crate::handlers::now_ms();
+    host.records.insert(
+        ("audit".into(), (now / crate::ledger::DAY).to_string()),
+        (
+            json!({"entries":[
+                {"at":now,"route":"members","id":"old","version":1},
+                {"at":now,"route":"pools","id":"gone","version":1}
+            ]}),
+            1,
+        ),
+    );
+    let mut edit = json!({"request":{"method":"POST","path":"api/members","query":"","content_type":"application/json"},
+        "edit":{"id":"old","version":0,"value":{"delete":true}}});
+    assert_eq!(
+        host.call(Stage::Management, edit.clone(), &[]).await["status"],
+        409
+    );
+    assert_eq!(host.records[&key].1, 7);
+    assert_eq!(host.records[&index].1, 3);
+    edit["edit"]["version"] = json!(1);
+    assert_eq!(
+        host.call(Stage::Management, edit.clone(), &[]).await["status"],
+        200
+    );
+    let result: Value = serde_json::from_slice(&host.response).unwrap();
+    assert_eq!(result, json!({"deleted":true,"id":"old"}));
+    assert!(!host.records.contains_key(&key));
+    assert_eq!(
+        host.records[&index].0,
+        json!({"members":["k"],"pools":["a"]})
+    );
+    assert_eq!(host.call(Stage::Management, edit, &[]).await["status"], 400);
+    let req = json!({"request":{"method":"GET","path":"api/audit","query":""}});
+    assert_eq!(host.call(Stage::Management, req, &[]).await["status"], 200);
+    let log: Value = serde_json::from_slice(&host.response).unwrap();
+    let entries = log["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["target_name"], "已删除成员");
+    assert_eq!(entries[1]["target_name"], "已删除拼车池");
+    assert_eq!(entries[2]["route"], "member_delete");
+    assert_eq!(entries[2]["version"], 2);
+    assert_eq!(entries[2]["action"], "清理已删除成员");
+    assert_eq!(entries[2]["target_name"], "test");
+}
+
+#[tokio::test]
+async fn management_overview() {
+    let mut host = Host::start().await;
+    host.keys
+        .push(json!({"id":"off","name":"停用","enabled":true}));
+    let mut disabled = member();
+    disabled["enabled"] = json!(false);
+    host.records
+        .insert(("members".into(), "off".into()), (disabled, 1));
+    host.records
+        .insert(("members".into(), "removed".into()), (member(), 1));
+    host.records.insert(
+        ("ledgers".into(), "index".into()),
+        (
+            json!({"pools":["a","b"],"members":["k","removed","off"]}),
+            1,
+        ),
     );
     host.member["billing_pending"] = json!([{"pool_id":"a"}]);
     let req = json!({"request":{"method":"GET","path":"api/overview","query":""}});
@@ -905,7 +1079,14 @@ async fn management_overview() {
         body["pool_stats"]["b"]["accounts"][0]["used_percent"],
         Value::Null
     );
-    let balance = &body["member_balances"]["k"]["providers"]["p"];
+    let members = &body["member_balances"];
+    assert_eq!(members["k"]["host_exists"], true);
+    assert_eq!(members["k"]["host_name"], "已登记");
+    assert_eq!(members["k"]["host_enabled"], true);
+    assert_eq!(members["k"]["host_groups"], json!(["a"]));
+    assert_eq!(members["off"]["host_exists"], true);
+    assert_eq!(members["removed"]["host_exists"], false);
+    let balance = &members["k"]["providers"]["p"];
     assert_eq!(balance["remaining_percent"], 100.);
     assert_eq!(balance["remaining_usd"], 50.);
     assert_eq!(balance["backup_pool_names"], json!(["乙"]));
@@ -923,6 +1104,6 @@ async fn management_overview() {
     );
     assert_eq!(
         body["alerts"],
-        json!({"unmanaged_key_count":1,"unbound_group_count":2,"billing_pending_count":1,"missing_price_count":0})
+        json!({"unmanaged_key_count":1,"unbound_group_count":2,"billing_pending_count":1,"missing_price_count":0,"deleted_member_count":1})
     );
 }

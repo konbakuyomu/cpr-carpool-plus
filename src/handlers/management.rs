@@ -10,7 +10,7 @@ use gateway_plugin_sdk::{
             AccountFacts, AccountFactsQuery, ClientKeyFactsQuery, QuotaFactsQuery,
             QuotaWindowDetails,
         },
-        host::{KEYS_LIST, KeyListRequest, KeyListResult},
+        host::{KEYS_LIST, KeyListRequest, KeyListResult, StateDeleteRequest},
         management::*,
     },
     client::{HostClient, TypedCall, TypedReply},
@@ -101,6 +101,10 @@ pub async fn write(
         _ => return Err(PluginFault::new(ErrorCode::InvalidInput, "invalid route")),
     };
     let (mut old, rev) = store.read::<Value>(ns, id).await?;
+    let deleting = route == "members" && edit.value.get("delete") == Some(&json!(true));
+    if deleting && old.is_none() {
+        return Err(PluginFault::new(ErrorCode::InvalidInput, "missing member"));
+    }
     if old
         .as_ref()
         .map_or(0, |v| v["version"].as_u64().unwrap_or_default())
@@ -111,6 +115,31 @@ pub async fn write(
     let mut v = edit.value;
     if !v.is_object() || id.is_empty() {
         return Err(PluginFault::new(ErrorCode::InvalidInput, "invalid record"));
+    }
+    if deleting {
+        let old_name = old.unwrap()["display_name"].clone();
+        let deleted = store
+            .delete(StateDeleteRequest {
+                namespace: ns.into(),
+                key: id.into(),
+                expected_version: rev.unwrap(),
+            })
+            .await?;
+        if !deleted {
+            return Err(PluginFault::new(ErrorCode::Conflict, "member not deleted"));
+        }
+        let (index, version) = store.read::<Index>("ledgers", "index").await?;
+        let mut index = index.unwrap_or_default();
+        index.members.remove(id);
+        store.save("ledgers", "index", &index, version).await?;
+        append_audit(
+            store,
+            now,
+            json!({"at":now,"route":"member_delete","id":id,
+            "version":edit.version+1,"name":old_name}),
+        )
+        .await?;
+        return Ok(json!({"deleted":true,"id":id}));
     }
     if route == "billing" && ns == "members" {
         let release = &v["release"];
@@ -170,13 +199,22 @@ pub async fn write(
             }
         }
     }
+    append_audit(
+        store,
+        now,
+        json!({"at":now,"route":route,"id":id,"version":edit.version+1}),
+    )
+    .await?;
+    Ok(value)
+}
+
+async fn append_audit(store: &impl PolicyStore, now: i64, entry: Value) -> Result<(), PluginFault> {
     let day = (now / DAY).to_string();
     let (log, version) = store.read::<Audit>("audit", &day).await?;
     let mut log = log.unwrap_or_default();
-    log.entries
-        .push(json!({"at":now,"route":route,"id":id,"version":edit.version+1}));
+    log.entries.push(entry);
     store.save("audit", &day, &log, version).await?;
-    Ok(value)
+    Ok(())
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -184,7 +222,7 @@ struct Audit {
     entries: Vec<Value>,
 }
 
-pub(super) async fn accounts(host: &HostClient) -> Result<Vec<AccountFacts>, PluginFault> {
+pub(crate) async fn accounts(host: &HostClient) -> Result<Vec<AccountFacts>, PluginFault> {
     let mut accounts = vec![];
     let mut cursor = None;
     loop {
@@ -201,6 +239,17 @@ pub(super) async fn accounts(host: &HostClient) -> Result<Vec<AccountFacts>, Plu
             return Ok(accounts);
         }
     }
+}
+
+pub(crate) fn group_accounts<'a>(
+    facts: &'a [AccountFacts],
+    provider: &'a str,
+    group: &'a str,
+) -> impl Iterator<Item = &'a String> {
+    facts
+        .iter()
+        .filter(move |a| a.provider_id == provider && a.group_ids.iter().any(|g| g == group))
+        .map(|a| &a.account_id)
 }
 
 async fn keys(host: &HostClient) -> Result<Vec<Value>, PluginFault> {
@@ -297,8 +346,15 @@ async fn overview(host: &HostClient, index: &Index, now: i64) -> Result<Value, P
     }
     let unbound: Vec<_> = groups.into_iter().map(|(id,(provider,names))|
         json!({"group_id":id,"provider_id":provider,"account_names":names})).collect();
-    let mut unmanaged = keys(host).await?;
-    unmanaged.retain(|k| !index.members.contains(k["id"].as_str().unwrap()));
+    let all_keys = keys(host).await?;
+    let live_keys: BTreeMap<_, _> = all_keys
+        .iter()
+        .map(|k| (k["id"].as_str().unwrap(), k))
+        .collect();
+    let unmanaged: Vec<_> = all_keys
+        .iter()
+        .filter(|k| !index.members.contains(k["id"].as_str().unwrap()))
+        .collect();
     let mut ledgers = json!({});
     let mut pools = BTreeMap::new();
     let mut stats = json!({});
@@ -349,11 +405,16 @@ async fn overview(host: &HostClient, index: &Index, now: i64) -> Result<Value, P
     }
     let mut balances = json!({});
     let mut pending = 0;
+    let mut deleted = 0;
     for id in &index.members {
         let Some(member) = host.get::<MemberPolicy>("members", id).await? else {
             continue;
         };
         pending += member.billing_pending.len();
+        let live = live_keys.get(id.as_str());
+        if live.is_none() {
+            deleted += 1;
+        }
         let mut providers = json!({});
         for (provider, policy) in &member.provider_policies {
             let primary = &policy.primary_pool_id;
@@ -386,12 +447,17 @@ async fn overview(host: &HostClient, index: &Index, now: i64) -> Result<Value, P
             );
             row["reset_at_ms"] = json!(resets[primary]);
             providers[provider] = row;
-            let stat = &mut stats[primary];
-            stat["member_count"] = json!(stat["member_count"].as_u64().unwrap() + 1);
-            stat["allocated_share_percent"] =
-                json!(stat["allocated_share_percent"].as_f64().unwrap() + policy.share_percent);
+            if live.is_some() && member.enabled {
+                let stat = &mut stats[primary];
+                stat["member_count"] = json!(stat["member_count"].as_u64().unwrap() + 1);
+                stat["allocated_share_percent"] =
+                    json!(stat["allocated_share_percent"].as_f64().unwrap() + policy.share_percent);
+            }
         }
-        balances[id] = json!({"display_name":member.display_name,"providers":providers});
+        balances[id] = json!({"display_name":member.display_name,"providers":providers,
+            "host_exists":live.is_some(),"host_name":live.map(|k|&k["name"]),
+            "host_enabled":live.map(|k|&k["enabled"]),"host_groups":live.map(|k|&k["groups"])
+        });
     }
     let matrix = host
         .get::<Matrix>("pricing", "matrix")
@@ -412,7 +478,7 @@ async fn overview(host: &HostClient, index: &Index, now: i64) -> Result<Value, P
     Ok(json!({
         "ledgers":ledgers,"holds":holds.len(),"pools":index.pools.len(),"members":index.members.len(),
         "pool_stats":stats,"member_balances":balances,"unbound_groups":unbound,"unmanaged_keys":unmanaged,
-        "alerts":{"billing_pending_count":pending,"missing_price_count":missing,
+        "alerts":{"billing_pending_count":pending,"missing_price_count":missing,"deleted_member_count":deleted,
             "unmanaged_key_count":unmanaged.len(),"unbound_group_count":unbound.len()}
     }))
 }
@@ -432,6 +498,7 @@ async fn audit(host: &HostClient, now: i64) -> Result<Value, PluginFault> {
             Some("billing") => ("解除待结算", "members"),
             Some("portal_fast") => ("自助调整 Fast", "members"),
             Some("members") => ("更新成员策略", "members"),
+            Some("member_delete") => ("清理已删除成员", "members"),
             Some("pools") => ("更新拼车池", "pools"),
             _ => return Err(PluginFault::new(ErrorCode::InvalidInput, "未知审计操作")),
         };
@@ -440,29 +507,33 @@ async fn audit(host: &HostClient, now: i64) -> Result<Value, PluginFault> {
             name
         } else {
             let name = match ns {
-                "lines" => "线路配置".into(),
-                "pricing" => "价格矩阵".into(),
+                "lines" => Some("线路配置".into()),
+                "pricing" => Some("价格矩阵".into()),
                 "pools" => {
-                    let pool = host
-                        .get::<Pool>(ns, id)
-                        .await?
-                        .ok_or_else(|| PluginFault::new(ErrorCode::InvalidInput, "找不到拼车池"))?;
-                    if pool.display_name.trim().is_empty() && facts.is_none() {
-                        facts = Some(accounts(host).await?);
+                    if let Some(pool) = host.get::<Pool>(ns, id).await? {
+                        if pool.display_name.trim().is_empty() && facts.is_none() {
+                            facts = Some(accounts(host).await?);
+                        }
+                        Some(pool_name(&pool, facts.as_deref().unwrap_or_default()))
+                    } else {
+                        None
                     }
-                    pool_name(&pool, facts.as_deref().unwrap_or_default())
                 }
-                _ => {
-                    host.get::<MemberPolicy>(ns, id)
-                        .await?
-                        .ok_or_else(|| PluginFault::new(ErrorCode::InvalidInput, "找不到成员"))?
-                        .display_name
-                }
+                _ => host
+                    .get::<MemberPolicy>(ns, id)
+                    .await?
+                    .map(|member| member.display_name),
             };
             names.entry(key).or_insert(name)
         };
         entry["action"] = json!(action);
-        entry["target_name"] = json!(target);
+        entry["target_name"] = json!(entry["name"].as_str().or(target.as_deref()).unwrap_or(
+            if ns == "pools" {
+                "已删除拼车池"
+            } else {
+                "已删除成员"
+            }
+        ));
     }
     Ok(json!(log))
 }
@@ -513,8 +584,23 @@ pub async fn handle(
     let result = if call.request.method == "GET" {
         read(&call.host, route, now).await
     } else {
-        match serde_json::from_slice(&call.payload) {
-            Ok(edit) => write(&call.host, route, edit, now).await,
+        match serde_json::from_slice::<Edit>(&call.payload) {
+            Ok(mut edit) => {
+                if route == "pools"
+                    && let Some(provider) = edit.value["provider_id"].as_str()
+                {
+                    let facts = accounts(&call.host).await?;
+                    let mut epochs = json!({});
+                    for account in group_accounts(&facts, provider, &edit.id) {
+                        epochs[account] = edit.value["account_epochs"]
+                            .get(account)
+                            .cloned()
+                            .unwrap_or_else(|| json!("1"));
+                    }
+                    edit.value["account_epochs"] = epochs;
+                }
+                write(&call.host, route, edit, now).await
+            }
             Err(e) => Err(invalid(e)),
         }
     };

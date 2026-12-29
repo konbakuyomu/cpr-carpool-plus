@@ -5,7 +5,7 @@ use super::{domain::*, handlers::scheduler, plugin};
 use gateway_plugin_sdk::{
     Capability, Manifest, PROTOCOL_VERSION, Stage,
     call::{
-        host::StatePutRequest,
+        host::{StateDeleteRequest, StatePutRequest},
         policy::{
             AccountScheduleDecision as Decision, AccountScheduleRequest,
             AccountScheduleRole as Role,
@@ -154,6 +154,10 @@ async fn reservation_reloads_after_first_write_conflict() {
                 }
             }
             self.0.put(request).await
+        }
+
+        async fn delete(&self, request: StateDeleteRequest) -> Result<bool, PluginFault> {
+            self.0.delete(request).await
         }
 
         async fn affinity(&self, provider: &str, key: &str) -> Result<Option<String>, PluginFault> {
