@@ -23,21 +23,22 @@ function setKey(k) {
 window.addEventListener('pagehide', clearKey)
 window.addEventListener('beforeunload', clearKey)
 
-function withKey(action) {
+function withKey(action, label) {
   if (sessionKey) return action(sessionKey)
   page.querySelector('.rekey')?.remove()
   const form = text('form', '', page, 'rekey')
-  const label = text('label', '为安全起见，请重新输入一次访问密钥以生成配置（仅在当前页面内存使用，不写入存储）', form)
+  const fieldLabel = text('label', '为安全起见，请重新输入一次访问密钥以生成配置（仅在当前页面内存使用，不写入存储）', form)
   const input = document.createElement('input')
   input.type = 'password'
   input.autocomplete = 'off'
   input.required = true
-  label.append(input)
+  fieldLabel.append(input)
   text('button', '确认并继续', form)
   const cancel = text('button', '取消', form)
   cancel.type = 'button'
   cancel.onclick = () => form.remove()
-  form.onsubmit = e => login(e, action)
+  form.onsubmit = e => login(e, action, label)
+  form.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
   input.focus()
 }
 
@@ -127,6 +128,7 @@ function left(ms) {
 function importConfig(url) {
   if (wechat) statusLine.textContent = '微信内置浏览器无法拉起 CC Switch，请使用电脑系统浏览器或复制配置。'
   else if (url.length > 2000) statusLine.textContent = '导入链接较长，可能无法拉起 CC Switch，请尝试复制配置。'
+  else statusLine.textContent = '正在拉起 CC Switch…若 2 秒内未弹窗，说明本机未注册 ccswitch:// 协议（Windows 请用官方 .msi 安装版，免安装/Scoop 版请改点「复制配置」）。'
   window.location.href = url
 }
 async function copyConfig(toml) {
@@ -158,16 +160,16 @@ function address(name, url, expiry, hasOpenAi, hasXai, ticks) {
   if (hasOpenAi) {
     const title = 'CPR · ' + name
     text('button', '导入 Codex', actions, 'primary').onclick = () => withKey(key =>
-      importConfig(ccSwitchUrl('codex', title, root, codexModel, key, codexLinkToml(title, root, key))))
+      importConfig(ccSwitchUrl('codex', title, root, codexModel, key, codexLinkToml(title, root, key))), '导入 Codex')
     text('button', '复制 Codex 配置', actions).onclick = () => withKey(key =>
-      copyConfig(codexFullToml(title, root, key)))
+      copyConfig(codexFullToml(title, root, key)), '复制 Codex 配置')
   }
   if (hasXai) {
     const title = 'CPR Grok · ' + name
     text('button', '导入 Grok', actions).onclick = () => withKey(key =>
-      importConfig(ccSwitchUrl('grokbuild', title, root, grokModel, key, grokToml(root, key))))
+      importConfig(ccSwitchUrl('grokbuild', title, root, grokModel, key, grokToml(root, key))), '导入 Grok')
     text('button', '复制 Grok 配置', actions).onclick = () => withKey(key =>
-      copyConfig(grokToml(root, key)))
+      copyConfig(grokToml(root, key)), '复制 Grok 配置')
   }
 }
 
@@ -218,7 +220,7 @@ function render(data) {
   text('h2', '接口地址')
   text('p', wechat
     ? '当前在微信内置浏览器中，无法拉起 CC Switch，请点右上角改用电脑系统浏览器打开，或使用下方「复制配置」'
-    : '一键导入需安装新版 CC Switch（推荐 v4.x）；导入确认框默认勾选立即切换。', page, 'hint')
+    : '一键导入需安装新版 CC Switch（推荐 v4.x，Windows 请用 .msi 安装版，免安装/Scoop 版未注册协议请用「复制配置」）；导入确认框默认勾选立即切换。', page, 'hint')
   const hasOpenAi = (data.providers?.openai?.length ?? 0) > 0
   const hasXai = (data.providers?.xai?.length ?? 0) > 0
   if (data.free_base_url) address('免费主站', data.free_base_url, null, hasOpenAi, hasXai, ticks)
@@ -260,7 +262,24 @@ async function run(action, options, onLogin) {
   } catch (err) { statusLine.textContent = err.message }
   finally { buttons.forEach(b => { b.disabled = false }) }
 }
-function login(e, action) {
+function showReady(action, label) {
+  page.querySelector('.rekey')?.remove()
+  const bar = text('div', '', page, 'rekey')
+  text('p', '密钥已验证，请点击按钮继续：', bar)
+  const actions = text('div', '', bar, 'actions')
+  const go = text('button', '立即' + label, actions, 'primary')
+  go.type = 'button'
+  go.onclick = () => {
+    bar.remove()
+    if (sessionKey) action(sessionKey)
+  }
+  const cancel = text('button', '取消', actions)
+  cancel.type = 'button'
+  cancel.onclick = () => bar.remove()
+  page.prepend(bar)
+  bar.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+}
+function login(e, action, label) {
   e.preventDefault()
   const input = e.target.querySelector('input')
   const key = input.value
@@ -268,7 +287,7 @@ function login(e, action) {
   if (/\s/.test(key)) { statusLine.textContent = '密钥不能包含空白'; return }
   return run('login', {method:'POST', headers:{Authorization:'Bearer ' + key}}, async () => {
     setKey(key)
-    if (await run('me') && action) await action(key)
+    if (await run('me') && action) showReady(action, label || '继续')
   })
 }
 el('login').onsubmit = login
