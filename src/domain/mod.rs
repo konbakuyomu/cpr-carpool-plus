@@ -41,6 +41,8 @@ pub enum PoolTopology {
 // pools 的记录键就是 CPR group_id。
 #[derive(Deserialize, Serialize)]
 pub struct Pool {
+    #[serde(default)]
+    pub display_name: String,
     pub metering_mode: MeteringMode,
     pub pool_topology: PoolTopology,
     pub selection_hint: Option<String>,
@@ -122,12 +124,16 @@ pub struct LineGrant {
 
 #[derive(Deserialize, Serialize)]
 pub struct EdgeLineRegistry {
+    #[serde(default)]
+    pub free_base_url: Option<String>,
     pub lines: BTreeMap<String, EdgeLineConfig>,
     pub version: u64,
 }
 
 #[derive(Deserialize, Serialize)]
 pub struct EdgeLineConfig {
+    #[serde(default)]
+    pub public_base_url: Option<String>,
     pub id: String,
     pub display_name: String,
     pub enabled: bool,

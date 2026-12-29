@@ -55,7 +55,7 @@ pub async fn handle(
             config,
             limits,
             &call.request.method,
-            path,
+            (path, query),
             &call.request.headers,
             source,
         )

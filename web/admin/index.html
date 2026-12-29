@@ -5,12 +5,17 @@
 <title>拼车策略与账本</title>
 <link rel="stylesheet" href="app.css">
 <main>
-<header><div><small>策略管理</small><h1>拼车策略与账本</h1></div><button id="sync">刷新数据</button></header>
-<section id="metrics"></section>
-<nav aria-label="管理页面"></nav>
-<p role="status" id="status"></p>
-<section id="panel"></section>
+  <header>
+    <nav aria-label="管理页面"></nav>
+    <div class="row"><small role="status" id="status"></small><button id="sync">刷新</button></div>
+  </header>
+  <section id="panel"></section>
 </main>
-<dialog><header><h2></h2><button id="cancel">取消</button></header><div id="editor"></div><p role="alert"></p><button id="save" class="primary">保存修改</button></dialog>
+<dialog><form></form></dialog>
+<script src="core.js"></script>
+<script src="members.js"></script>
+<script src="pools.js"></script>
+<script src="lines.js"></script>
+<script src="settings.js"></script>
 <script src="app.js"></script>
 </html>

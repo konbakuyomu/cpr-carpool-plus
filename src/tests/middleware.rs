@@ -236,14 +236,30 @@ impl Host {
                             .unwrap();
                             continue;
                         }
-                        "host.data.quota.details" | "host.data.quota.history" => {
+                        "host.keys.list" => json!({"keys":[
+                            {"id":"k","name":"已登记","enabled":true},
+                            {"id":"new","name":"待登记","enabled":true}
+                        ]}),
+                        "host.data.accounts.list"
+                        | "host.data.keys.get"
+                        | "host.data.quota.details"
+                        | "host.data.quota.history" => {
                             let reset = self.at + crate::ledger::WEEK;
-                            let data = if method.ends_with("details") {
+                            let query: Value = serde_json::from_slice(&frame.payload).unwrap();
+                            let data = if method.ends_with("accounts.list") {
+                                json!({"schema_version":1,"accounts":[
+                                    {"account_id":"one","name":"甲","provider_id":"p","group_ids":["a","z"],"enabled":true,"updated_at_ms":1},
+                                    {"account_id":"two","name":"乙","provider_id":"p","group_ids":["b","d"],"enabled":true,"updated_at_ms":1}
+                                ]})
+                            } else if method.ends_with("keys.get") {
+                                json!({"schema_version":1,"client_key_id":query["client_key_id"],"enabled":true,"group_ids":["a"]})
+                            } else if method.ends_with("details") && query["account_id"] != "one" {
+                                Value::Null
+                            } else if method.ends_with("details") {
                                 json!({"schema_version":1,"account_id":"one","observed_at_ms":self.at,"limit_reached":false,
                                     "windows":[{"key":"week","group":"test","label":"test","window_seconds":604800,"used_percent":2.,
                                     "reset_at_ms":reset,"limit_reached":false}]})
                             } else {
-                                let query: Value = serde_json::from_slice(&frame.payload).unwrap();
                                 let mut samples = vec![];
                                 if query["start_ms"].as_i64().unwrap() <= self.at - 10 {
                                     samples.push(json!({"observed_at_ms":self.at-10,"reset_at_ms":reset,"used_percent":0.}));
@@ -619,12 +635,30 @@ async fn portal_session_csrf_and_rate() {
     let raw = String::from_utf8(cookie.value).unwrap();
     assert!(raw.contains("HttpOnly; Secure; SameSite=Lax"));
     let value = raw.split(';').next().unwrap();
+    host.lines["free_base_url"] = json!("https://local/free");
+    host.lines["lines"]["route"]["public_base_url"] = json!("https://local/line");
     let mut me = http("/carpool-usage/api/me", &[h("cookie", value)]);
     me["request"]["method"] = json!("GET");
     assert_eq!(host.call(Stage::Http, me.clone(), &[]).await["status"], 200);
     let body: Value = serde_json::from_slice(&host.response).unwrap();
     assert_eq!(body["providers"]["p"][0]["remaining_usd"], 50.);
-    assert!(body.get("client_key_id").is_none());
+    assert_eq!(body["display_name"], "test");
+    assert_eq!(body["providers"]["p"][0]["pool_name"], "甲");
+    assert_eq!(body["providers"]["p"][0]["remaining_percent"], 100.);
+    assert_eq!(
+        body["providers"]["p"][0]["reset_at_ms"],
+        host.at + crate::ledger::WEEK
+    );
+    assert_eq!(body["free_base_url"], "https://local/free");
+    assert_eq!(
+        body["lines"]["route"]["public_base_url"],
+        "https://local/line"
+    );
+    assert_eq!(
+        body["fast_policy"],
+        json!({"allowed":false,"mode":"enabled","effective":"disabled","until_ms":null})
+    );
+    assert!(!body.to_string().contains("client_key_id"));
     me["request"]["headers"] = json!([h("cookie", &format!("{value}a"))]);
     assert_eq!(host.call(Stage::Http, me, &[]).await["status"], 401);
     let logout = "/carpool-usage/api/logout";
@@ -756,4 +790,139 @@ async fn management_registration_and_version_conflict() {
         .unwrap()
         .1;
     assert_eq!(log.0["entries"].as_array().unwrap().len(), 1);
+    let req = json!({"request":{"method":"GET","path":"api/audit","query":""}});
+    assert_eq!(host.call(Stage::Management, req, &[]).await["status"], 200);
+    let body: Value = serde_json::from_slice(&host.response).unwrap();
+    let entry = &body["entries"][0];
+    assert_eq!(entry["route"], "lines");
+    assert_eq!(entry["id"], "registry");
+    assert_eq!(entry["version"], 2);
+    assert_eq!(entry["action"], "更新线路配置");
+    assert_eq!(entry["target_name"], "线路配置");
+}
+
+#[tokio::test]
+async fn portal_fast_permissions_timer_and_audit() {
+    let mut host = Host::configured(json!({"sessionCookieSecret":"test-signature"})).await;
+    let login = http(
+        "/carpool-usage/api/login",
+        &[h("Authorization", "Bearer test")],
+    );
+    let result = host.call(Stage::Http, login, &[]).await;
+    let cookie: MiddlewareHeader = serde_json::from_value(result["headers"][0].clone()).unwrap();
+    let raw = String::from_utf8(cookie.value).unwrap();
+    let value = raw.split(';').next().unwrap();
+    let timed = "/carpool-usage/api/fast?mode=timed&minutes=60";
+    let headers = [
+        h("host", "local"),
+        h("origin", "https://local"),
+        h("sec-fetch-site", "same-origin"),
+        h("cookie", value),
+    ];
+    assert_eq!(
+        host.call(Stage::Http, http(timed, &headers[..3]), &[])
+            .await["status"],
+        401
+    );
+    for (i, bad, status) in [
+        (3, h("cookie", &format!("{value}x")), 401),
+        (1, h("origin", "https://wrong"), 403),
+        (2, h("sec-fetch-site", "cross-site"), 403),
+    ] {
+        let mut changed = headers.clone();
+        changed[i] = bad;
+        assert_eq!(
+            host.call(Stage::Http, http(timed, &changed), &[]).await["status"],
+            status
+        );
+    }
+    for (enabled, allowed, mode) in [
+        (false, true, "default"),
+        (true, false, "default"),
+        (true, true, "enabled"),
+    ] {
+        host.member["enabled"] = json!(enabled);
+        host.member["fast_policy"] = json!({"allowed":allowed,"mode":mode});
+        assert_eq!(
+            host.call(Stage::Http, http(timed, &headers), &[]).await["status"],
+            403
+        );
+    }
+    host.member["fast_policy"]["mode"] = json!("default");
+    let bad = http("/carpool-usage/api/fast?mode=timed&minutes=10", &headers);
+    assert_eq!(host.call(Stage::Http, bad, &[]).await["status"], 400);
+    assert!(host.records.is_empty());
+    let start = crate::handlers::now_ms();
+    assert_eq!(
+        host.call(Stage::Http, http(timed, &headers), &[]).await["status"],
+        200
+    );
+    let body: Value = serde_json::from_slice(&host.response).unwrap();
+    let fast = &body["fast_policy"];
+    assert_eq!(fast["mode"], "timed");
+    assert_eq!(fast["effective"], "enabled");
+    let until = fast["until_ms"].as_i64().unwrap();
+    assert!((start..=crate::handlers::now_ms()).contains(&(until - 3_600_000)));
+    let standard = http("/carpool-usage/api/fast?mode=default", &headers);
+    assert_eq!(host.call(Stage::Http, standard, &[]).await["status"], 200);
+    let restored: Value = serde_json::from_slice(&host.response).unwrap();
+    assert_eq!(
+        restored["fast_policy"],
+        json!({"allowed":true,"mode":"default","effective":"default","until_ms":null})
+    );
+    assert_eq!(
+        host.records[&("members".into(), "k".into())].0["version"],
+        3
+    );
+    let req = json!({"request":{"method":"GET","path":"api/audit","query":""}});
+    assert_eq!(host.call(Stage::Management, req, &[]).await["status"], 200);
+    let log: Value = serde_json::from_slice(&host.response).unwrap();
+    assert_eq!(log["entries"].as_array().unwrap().len(), 2);
+    for entry in log["entries"].as_array().unwrap() {
+        assert_eq!(entry["route"], "portal_fast");
+        assert_eq!(entry["action"], "自助调整 Fast");
+        assert_eq!(entry["target_name"], "test");
+    }
+}
+
+#[tokio::test]
+async fn management_overview() {
+    let mut host = Host::start().await;
+    host.records.insert(
+        ("ledgers".into(), "index".into()),
+        (json!({"pools":["a","b"],"members":["k"]}), 1),
+    );
+    host.member["billing_pending"] = json!([{"pool_id":"a"}]);
+    let req = json!({"request":{"method":"GET","path":"api/overview","query":""}});
+    assert_eq!(host.call(Stage::Management, req, &[]).await["status"], 200);
+    let body: Value = serde_json::from_slice(&host.response).unwrap();
+    let pool = &body["pool_stats"]["a"];
+    assert_eq!(pool["display_name"], "甲");
+    assert_eq!(pool["member_count"], 1);
+    assert_eq!(pool["allocated_share_percent"], 50.);
+    assert_eq!(pool["accounts"][0]["used_percent"], 2.);
+    assert_eq!(
+        body["pool_stats"]["b"]["accounts"][0]["used_percent"],
+        Value::Null
+    );
+    let balance = &body["member_balances"]["k"]["providers"]["p"];
+    assert_eq!(balance["remaining_percent"], 100.);
+    assert_eq!(balance["remaining_usd"], 50.);
+    assert_eq!(balance["backup_pool_names"], json!(["乙"]));
+    assert_eq!(balance["backup_active"], false);
+    assert_eq!(
+        body["unbound_groups"],
+        json!([
+            {"group_id":"d","provider_id":"p","account_names":["乙"]},
+            {"group_id":"z","provider_id":"p","account_names":["甲"]}
+        ])
+    );
+    assert_eq!(
+        body["unmanaged_keys"],
+        json!([{"id":"new","name":"待登记","groups":["a"],"enabled":true}])
+    );
+    assert_eq!(
+        body["alerts"],
+        json!({"unmanaged_key_count":1,"unbound_group_count":2,"billing_pending_count":1,"missing_price_count":0})
+    );
 }

@@ -5,16 +5,16 @@
 <title>我的用量小票</title>
 <link rel="stylesheet" href="/carpool-usage/app.css">
 <main>
-<header><span>拼车服务　/　个人中心</span><button id="theme">切换明暗</button></header>
-<article>
-<h1>我的用量小票</h1>
-<p id="status" role="status">正在核对登录状态…</p>
-<form hidden id="login"><label>访问密钥<input required type="password" autocomplete="off" placeholder="输入个人访问密钥"></label>
-<button>查看小票</button></form>
-<div id="receipt"></div>
-<button id="logout" hidden>退出登录</button>
-</article>
-<footer>仅显示本人的可用额度　·　金额单位 USD</footer>
+  <article>
+    <header><h1 id="member">我的用量小票</h1><button id="logout" hidden>退出登录</button></header>
+    <p id="status" role="status">正在核对登录状态…</p>
+    <form hidden id="login">
+      <label>访问密钥<input required type="password" autocomplete="off" placeholder="输入个人访问密钥"></label>
+      <button>查看小票</button>
+    </form>
+    <div id="receipt"></div>
+  </article>
+  <footer>个人用量小票 · 金额单位 USD</footer>
 </main>
 <script src="/carpool-usage/app.js"></script>
 </html>

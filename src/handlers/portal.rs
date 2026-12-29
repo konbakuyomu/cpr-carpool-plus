@@ -1,9 +1,10 @@
-use super::{header, http::bearer, now_ms};
+use super::{header, http::bearer, management, now_ms};
 use crate::{
-    domain::{Config, EdgeLineRegistry, MemberPolicy, PolicyStore, Pool},
+    domain::{Config, EdgeLineRegistry, FastMode, MemberPolicy, PolicyStore, Pool},
     ledger::View,
 };
 use gateway_plugin_sdk::{
+    ErrorCode,
     call::{data::VerifyClientRequest, middleware::MiddlewareHeader},
     client::{HostClient, HttpBody, HttpResponse},
 };
@@ -156,6 +157,7 @@ async fn receipt(
     now: i64,
 ) -> Result<Value, u16> {
     let mut providers = json!({});
+    let mut facts = None;
     for (provider, policy) in &member.provider_policies {
         let (view, _) = View::load(host, id, provider, policy, now)
             .await
@@ -178,12 +180,34 @@ async fn receipt(
                 .balance(host, pool_id, &pool)
                 .await
                 .map_err(|_| 503u16)?;
-            pools.push(json!({"pool_id":pool_id,"is_backup":pool_id!=&policy.primary_pool_id,"remaining_usd":balance.remaining_usd,
-                "outside_usd":balance.outside_usd,"outside_remaining_usd":balance.outside_remaining_usd}));
+            if pool.display_name.trim().is_empty() && facts.is_none() {
+                facts = Some(management::accounts(host).await.map_err(|_| 503u16)?);
+            }
+            let mut reset = None;
+            for account in pool.account_epochs.keys() {
+                if let Some((window, _)) = management::weekly(host, account).await {
+                    reset = reset
+                        .into_iter()
+                        .chain(window.reset_at_ms.filter(|t| *t > now))
+                        .min();
+                }
+            }
+            let backup = pool_id != &policy.primary_pool_id;
+            let mut row = management::balance_fields(&balance, policy, backup, now);
+            row["pool_id"] = json!(pool_id);
+            row["pool_name"] = json!(management::pool_name(
+                &pool,
+                facts.as_deref().unwrap_or_default()
+            ));
+            row["is_backup"] = json!(backup);
+            row["metering_mode"] = json!(pool.metering_mode);
+            row["reset_at_ms"] = json!(reset);
+            pools.push(row);
         }
         providers[provider] = json!(pools);
     }
     let mut lines = json!({});
+    let mut free_base_url = None;
     if let Some(registry) = host
         .get::<EdgeLineRegistry>("lines", "registry")
         .await
@@ -191,13 +215,16 @@ async fn receipt(
     {
         for (id, g) in &member.line_grants {
             if registry.permits(&member, id, now) {
-                lines[id] =
-                    json!({"name":registry.lines[id].display_name,"expires_at_ms":g.expires_at_ms});
+                lines[id] = json!({"name":registry.lines[id].display_name,"expires_at_ms":g.expires_at_ms,"public_base_url":registry.lines[id].public_base_url});
             }
         }
+        free_base_url = registry.free_base_url;
     }
-    let mut data =
-        json!({"providers":providers,"fast":member.fast_policy.effective(now),"lines":lines});
+    let fast = &member.fast_policy;
+    let mut data = json!({"display_name":member.display_name,"providers":providers,
+        "free_base_url":free_base_url,"lines":lines,"fast":fast.effective(now),
+        "fast_policy":{"allowed":fast.allowed,"mode":fast.mode,"until_ms":fast.until_ms,"effective":fast.effective(now)}
+    });
     if let (Some(path), Some(subject)) = (
         &config.optional_new_api_budget_view_path,
         &member.budget_subject,
@@ -218,7 +245,7 @@ pub async fn handle(
     config: &Config,
     limits: &Logins,
     method: &str,
-    path: &str,
+    (path, query): (&str, &str),
     headers: &[MiddlewareHeader],
     source: Option<&str>,
 ) -> Result<HttpResponse, u16> {
@@ -246,14 +273,16 @@ pub async fn handle(
                 include_bytes!("../../web/portal/app.js"),
             ));
         }
-        ("POST", "/carpool-usage/api/logout") => {
+        ("POST", "/carpool-usage/api/logout" | "/carpool-usage/api/fast") => {
             let host = get("host").map_err(|_| 403u16)?;
             if get("origin").map_err(|_| 403u16)? != format!("https://{host}")
                 || get("sec-fetch-site").map_err(|_| 403u16)? != "same-origin"
             {
                 return Err(403);
             }
-            return Ok(cookie("", 0));
+            if path == "/carpool-usage/api/logout" {
+                return Ok(cookie("", 0));
+            }
         }
         ("POST", "/carpool-usage/api/login") | ("GET", "/carpool-usage/api/me") => {}
         _ => return Err(404),
@@ -263,7 +292,8 @@ pub async fn handle(
         .as_deref()
         .filter(|k| !k.is_empty())
         .ok_or(503u16)?;
-    let id = if method == "POST" {
+    let login = path == "/carpool-usage/api/login";
+    let id = if login {
         if !limits.allow(source.ok_or(403u16)?, now / 1000) {
             return Err(429);
         }
@@ -276,14 +306,51 @@ pub async fn handle(
     } else {
         verify(get("cookie")?, key, now / 1000).ok_or(401u16)?
     };
-    let member = host
+    let mut member = host
         .get::<MemberPolicy>("members", &id)
         .await
         .map_err(|_| 503u16)?
         .filter(|m| m.enabled)
         .ok_or(403u16)?;
-    if method == "POST" {
+    if login {
         return Ok(cookie(&sign(&id, key, now / 1000), LIFE));
+    }
+    if path == "/carpool-usage/api/fast" {
+        let fast = &mut member.fast_policy;
+        if !fast.allowed || matches!(fast.mode, FastMode::Enabled) {
+            return Err(403);
+        }
+        let minutes: Option<i64> = match query {
+            "mode=default" => None,
+            "mode=timed&minutes=30" | "minutes=30&mode=timed" => Some(30),
+            "mode=timed&minutes=60" | "minutes=60&mode=timed" => Some(60),
+            "mode=timed&minutes=120" | "minutes=120&mode=timed" => Some(120),
+            _ => return Err(400),
+        };
+        fast.mode = if minutes.is_some() {
+            FastMode::Timed
+        } else {
+            FastMode::Default
+        };
+        fast.until_ms = minutes.map(|m| now + m * 60_000);
+        management::write(
+            host,
+            "portal_fast",
+            management::Edit {
+                id: id.clone(),
+                version: member.version,
+                value: json!(member),
+            },
+            now,
+        )
+        .await
+        .map_err(|e| {
+            if e.code == ErrorCode::Conflict {
+                409u16
+            } else {
+                503u16
+            }
+        })?;
     }
     let body = receipt(host, config, &id, member, now).await?;
     Ok(response(
@@ -296,6 +363,24 @@ pub async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_records_without_names_and_urls() {
+        let pool: Pool = serde_json::from_value(json!({
+            "provider_id":"p","account_epochs":{},"metering_mode":"quota_percent",
+            "pool_topology":"single_carpool","allow_backup_lend":false,
+            "default_account_prior_usd":100,"version":1
+        }))
+        .unwrap();
+        assert!(pool.display_name.is_empty());
+        let registry: EdgeLineRegistry = serde_json::from_value(json!({
+            "lines":{"line":{"id":"line","display_name":"测试","enabled":true,"maintenance":false}},
+            "version":1
+        }))
+        .unwrap();
+        assert_eq!(registry.free_base_url, None);
+        assert_eq!(registry.lines["line"].public_base_url, None);
+    }
+
     #[test]
     fn cookie_expires_and_projection_is_isolated() {
         let token = format!("{NAME}={}", sign("member", "test", 1));
