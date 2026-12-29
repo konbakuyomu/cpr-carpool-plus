@@ -1,0 +1,81 @@
+{
+  "manifestVersion": 2,
+  "publisher": "carpool",
+  "name": "carpool-plus",
+  "displayName": "拼车策略与账本",
+  "description": "拼车成员、线路和账号池策略",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "engines": { "codex-proxy-rs": ">=3.70.0, <4.0.0" },
+  "main": "bin/cpr-carpool-plus",
+  "runtime": "trustedProcess",
+  "contributes": {
+    "middleware": {
+      "version": 7,
+      "stages": ["http", "request"],
+      "inputFormats": ["http", "openai", "xai"],
+      "outputFormats": ["http", "openai", "xai"],
+      "httpPaths": ["/internal/edge-auth", "/carpool-usage", "/carpool-usage/*", "/v1/*"],
+      "omitBodyAt": ["request"]
+    },
+    "scheduler": { "version": 4 },
+    "observer": { "version": 2 },
+    "management": { "version": 2 },
+    "maintenance": { "version": 1 }
+  },
+  "configurationSchema": {
+    "type": "object",
+    "properties": {
+      "edgeAuthSecret": { "type": "string", "minLength": 1, "maxLength": 256 },
+      "sessionCookieSecret": { "type": "string", "minLength": 1, "maxLength": 256 },
+      "trustedInternalSources": { "type": "array", "maxItems": 64, "items": { "type": "string", "maxLength": 128 } },
+      "optionalNewApiBudgetViewPath": { "type": "string", "maxLength": 1024 },
+      "defaultPriorProUsd": { "type": "number", "minimum": 0, "maximum": 1000000, "default": 1766.0 },
+      "defaultPriorPlusUsd": { "type": "number", "minimum": 0, "maximum": 1000000, "default": 104.0 }
+    },
+    "additionalProperties": false
+  },
+  "secretFields": ["edgeAuthSecret", "sessionCookieSecret"],
+  "resources": {
+    "web/admin/index.html": "text/html",
+    "web/admin/app.js": "text/javascript",
+    "web/admin/app.css": "text/css",
+    "web/portal/index.html": "text/html",
+    "web/portal/app.js": "text/javascript",
+    "web/portal/app.css": "text/css"
+  },
+  "state": [
+    {
+      "namespace": "pools", "schemaVersion": 1, "schema": { "type": "object" },
+      "maximumRecords": 10000, "maximumBytes": 16777216, "maximumValueBytes": 262144
+    },
+    {
+      "namespace": "members", "schemaVersion": 1, "schema": { "type": "object" },
+      "maximumRecords": 10000, "maximumBytes": 16777216, "maximumValueBytes": 262144
+    },
+    {
+      "namespace": "lines", "schemaVersion": 1, "schema": { "type": "object" },
+      "maximumRecords": 1, "maximumBytes": 262144, "maximumValueBytes": 262144
+    },
+    {
+      "namespace": "ledgers", "schemaVersion": 1, "schema": { "type": "object" },
+      "maximumRecords": 10000, "maximumBytes": 16777216, "maximumValueBytes": 262144
+    },
+    {
+      "namespace": "samples", "schemaVersion": 1, "schema": { "type": "object" },
+      "maximumRecords": 10000, "maximumBytes": 16777216, "maximumValueBytes": 262144
+    },
+    {
+      "namespace": "pricing", "schemaVersion": 1, "schema": { "type": "object" },
+      "maximumRecords": 10000, "maximumBytes": 16777216, "maximumValueBytes": 262144
+    },
+    {
+      "namespace": "audit", "schemaVersion": 1, "schema": { "type": "object" },
+      "maximumRecords": 10000, "maximumBytes": 16777216, "maximumValueBytes": 262144
+    },
+    {
+      "namespace": "sessions", "schemaVersion": 1, "schema": { "type": "object" },
+      "maximumRecords": 10000, "maximumBytes": 16777216, "maximumValueBytes": 262144
+    }
+  ]
+}

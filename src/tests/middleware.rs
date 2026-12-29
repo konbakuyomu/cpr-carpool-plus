@@ -1,0 +1,744 @@
+use super::{
+    Config, Manifest, PROTOCOL_VERSION, Stage, Value, json, lines, member, plugin, pool,
+    schedule_request,
+};
+use gateway_plugin_sdk::{
+    CallContext, ErrorCode, Frame, Handshake, Message, PluginFault, RequestContext,
+    call::{
+        data::CLIENT_VERIFY,
+        host::{AFFINITY_LOOKUP, STATE_GET},
+        middleware::{HANDLE_METHOD, MiddlewareHeader, NEXT_METHOD},
+    },
+    client::{PluginSession, SessionConfig, read_frame, write_frame},
+};
+use std::sync::Arc;
+use tokio::io::DuplexStream;
+
+fn h(name: &str, value: &str) -> MiddlewareHeader {
+    MiddlewareHeader {
+        name: name.into(),
+        value: value.as_bytes().to_vec(),
+    }
+}
+
+fn http(uri: &str, headers: &[MiddlewareHeader]) -> Value {
+    json!({"request_id":"r","settings_sources":null,"call_id":"http",
+        "request":{"method":"POST","uri":uri,"version":"HTTP/1.1","settings":null,
+        "headers":headers,"body":{"kind":"handle","handle":"untouched"}}})
+}
+
+fn request(headers: &[MiddlewareHeader]) -> Value {
+    json!({"body_omitted":true,"request_id":"r","settings_sources":null,"settings":{"fast_mode":null},
+        "client_key_id":"k","account_group_ids":["a","b","c"],"mount":"request","operation":"responses",
+        "protocol":"openai","endpoint":"/v1/responses","transport":"web_socket","account_relation":"unknown","headers":headers})
+}
+
+// 通过 SDK 的双向帧观察实际 next 与回调，未声明的正文读取会直接使测试失败。
+struct Host {
+    io: DuplexStream,
+    id: u64,
+    member: Value,
+    lines: Value,
+    offline: bool,
+    verified: usize,
+    next: Option<Value>,
+    source: Option<String>,
+    records: std::collections::BTreeMap<(String, String), (Value, u64)>,
+    response: Vec<u8>,
+    scans: Vec<Value>,
+    identity: String,
+    at: i64,
+}
+
+impl Host {
+    async fn start() -> Self {
+        Self::configured(json!({})).await
+    }
+    async fn configured(extra: Value) -> Self {
+        let (mut io, peer) = tokio::io::duplex(65536);
+        let (reader, writer) = tokio::io::split(peer);
+        let manifest = Manifest::from_author_slice(include_bytes!("../../plugin.json")).unwrap();
+        let mut handshake = Handshake {
+            protocol_version: PROTOCOL_VERSION,
+            artifact_sha256: "0".repeat(64),
+            plugin_id: manifest.plugin_id().unwrap(),
+            instance_id: "i".into(),
+            generation: 1,
+            incarnation: "test".into(),
+            configuration: json!({"edgeAuthSecret":"fixture","trustedInternalSources":["local"]}),
+            contributes: manifest.contributes,
+        };
+        handshake
+            .configuration
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        write_frame(&mut io, &Frame::control(Message::Hello { handshake }))
+            .await
+            .unwrap();
+        let session = PluginSession::accept(reader, writer, SessionConfig::default())
+            .await
+            .unwrap();
+        let config: Config =
+            serde_json::from_value(session.handshake().configuration.clone()).unwrap();
+        tokio::spawn(session.run(plugin(config).unwrap()));
+        assert!(matches!(
+            read_frame(&mut io).await.unwrap().message,
+            Message::Ready { .. }
+        ));
+        Self {
+            io,
+            records: Default::default(),
+            response: vec![],
+            scans: vec![],
+            identity: "first".into(),
+            at: crate::handlers::now_ms() - 1000,
+            id: 1,
+            member: member(),
+            lines: lines(),
+            offline: false,
+            verified: 0,
+            next: None,
+            source: Some("local".into()),
+        }
+    }
+
+    async fn call(&mut self, stage: Stage, params: Value, original: &[MiddlewareHeader]) -> Value {
+        let id = self.id;
+        self.id += 2;
+        self.next = None;
+        let context = CallContext {
+            request: Some(Arc::new(RequestContext {
+                method: "POST".into(),
+                uri: "/v1/responses".into(),
+                http_version: "HTTP/1.1".into(),
+                headers: original.to_vec(),
+                peer_addr: None,
+                client_ip: self.source.clone(),
+            })),
+            call_id: id,
+            instance_id: "i".into(),
+            generation: 1,
+            incarnation: "test".into(),
+            stage,
+            timeout_ms: 1500,
+            resource_stream: false,
+            resource_scope_id: format!("scope-{id}"),
+            request_id: Some("r".into()),
+            attempt_id: None,
+            account_id: None,
+            credential_revision: None,
+        };
+        let method = if stage == Stage::Management {
+            "management.handle"
+        } else if stage == Stage::Registration {
+            "management.register"
+        } else if stage == Stage::Maintenance {
+            "plugin.reconcile"
+        } else if stage == Stage::Observation {
+            "observer.observe"
+        } else if stage == Stage::Scheduling {
+            "policy.schedule_account"
+        } else {
+            HANDLE_METHOD
+        };
+        let (params, payload) = if stage == Stage::Management {
+            (
+                params["request"].clone(),
+                serde_json::to_vec(&params["edit"]).unwrap(),
+            )
+        } else {
+            (params, vec![])
+        };
+        write_frame(
+            &mut self.io,
+            &Frame {
+                message: Message::Call {
+                    id,
+                    method: method.into(),
+                    context,
+                    params,
+                },
+                payload,
+            },
+        )
+        .await
+        .unwrap();
+        if matches!(stage, Stage::Request | Stage::Http) {
+            write_frame(
+                &mut self.io,
+                &Frame::control(Message::Credit {
+                    id,
+                    bytes: 65536,
+                    frames: 1,
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        loop {
+            let frame = read_frame(&mut self.io).await.unwrap();
+            let reply = match frame.message {
+                Message::Result {
+                    id: response_id,
+                    result,
+                } => {
+                    assert_eq!(id, response_id);
+                    self.response = frame.payload;
+                    return result;
+                }
+                Message::Suspend { .. }
+                | Message::CallbackConsumed { .. }
+                | Message::End { error: None, .. } => continue,
+                Message::Resume { id, epoch } => Frame::control(Message::Resumed { id, epoch }),
+                Message::Callback {
+                    id, method, params, ..
+                } => {
+                    let result = match method.as_str() {
+                        STATE_GET if self.offline => {
+                            write_frame(
+                                &mut self.io,
+                                &Frame::control(Message::Error {
+                                    id,
+                                    error: PluginFault::new(ErrorCode::Fault, "offline"),
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                            continue;
+                        }
+                        "host.state.put" => {
+                            let k = (
+                                params["namespace"].as_str().unwrap().to_string(),
+                                params["key"].as_str().unwrap().to_string(),
+                            );
+                            let ver = params["expected_version"].as_u64().unwrap_or(0) + 1;
+                            self.records.insert(k, (params["value"].clone(), ver));
+                            json!({"version":ver})
+                        }
+                        "host.auth.list" => {
+                            json!({"accounts":[{"account_id":"one","provider_id":"p","name":"test","upstream_user_id":self.identity,
+                            "credential_revision":1,"plan_type":"pro","authentication_kind":"oauth","enabled":true,
+                            "credential_state":"valid","has_refresh_token":true}]})
+                        }
+                        "host.data.quota.details" | "host.data.quota.history" => {
+                            let reset = self.at + crate::ledger::WEEK;
+                            let data = if method.ends_with("details") {
+                                json!({"schema_version":1,"account_id":"one","observed_at_ms":self.at,"limit_reached":false,
+                                    "windows":[{"key":"week","group":"test","label":"test","window_seconds":604800,"used_percent":2.,
+                                    "reset_at_ms":reset,"limit_reached":false}]})
+                            } else {
+                                let query: Value = serde_json::from_slice(&frame.payload).unwrap();
+                                let mut samples = vec![];
+                                if query["start_ms"].as_i64().unwrap() <= self.at - 10 {
+                                    samples.push(json!({"observed_at_ms":self.at-10,"reset_at_ms":reset,"used_percent":0.}));
+                                }
+                                json!({"schema_version":1,"samples":samples})
+                            };
+                            write_frame(
+                                &mut self.io,
+                                &Frame {
+                                    message: Message::Result {
+                                        id,
+                                        result: json!({}),
+                                    },
+                                    payload: serde_json::to_vec(&data).unwrap(),
+                                },
+                            )
+                            .await
+                            .unwrap();
+                            continue;
+                        }
+                        "host.services.call" => {
+                            assert_eq!(params["operation"], "pricing.evaluate");
+                            let mut estimates = vec![];
+                            for p in params["input"]["items"].as_array().unwrap() {
+                                assert_eq!(p["tokens"]["image_input_tokens"], "0");
+                                assert_eq!(p["tokens"]["image_output_tokens"], "0");
+                                estimates.push(json!({"status":"estimated","id":p["id"],
+                                    "cost":{"kind":"known","source":"calculated","currency":"USD","amount":if p["service_tier"]=="priority"{"0"}else{"1"}},
+                                    "breakdown":{"input_amount":"1","output_amount":"0","cache_read_amount":"0","cache_write_amount":"0",
+                                        "standard_amount":"1","long_context_billing_applied":false,"custom_multiplier_bps":10000}}));
+                            }
+                            json!({"Ok":{"items":estimates}})
+                        }
+                        "host.usage.records.scan" => {
+                            let batch = json!({"reader":null,"batch":{"observation":{"generated_at_ms":1,"analytics":null,"total_groups":null},"items":self.scans,"complete":true}});
+                            write_frame(
+                                &mut self.io,
+                                &Frame {
+                                    message: Message::Result {
+                                        id,
+                                        result: json!({}),
+                                    },
+                                    payload: serde_json::to_vec(&batch).unwrap(),
+                                },
+                            )
+                            .await
+                            .unwrap();
+                            continue;
+                        }
+                        STATE_GET => {
+                            let key = (
+                                params["namespace"].as_str().unwrap().to_string(),
+                                params["key"].as_str().unwrap().to_string(),
+                            );
+                            if let Some((value, version)) = self.records.get(&key) {
+                                json!({"record":{"value":value,"version":version,"schema_version":1}})
+                            } else {
+                                let value = match (
+                                    params["namespace"].as_str().unwrap(),
+                                    params["key"].as_str().unwrap(),
+                                ) {
+                                    ("pricing", "matrix") if stage != Stage::Maintenance => {
+                                        super::prices()
+                                    }
+                                    ("members", "k") => self.member.clone(),
+                                    ("lines", "registry") => self.lines.clone(),
+                                    ("pools", "a") => pool("one"),
+                                    ("pools", "b") => pool("two"),
+                                    ("pools", "c") => pool("three"),
+                                    _ => Value::Null,
+                                };
+                                if value.is_null() {
+                                    json!({"record":null})
+                                } else {
+                                    json!({"record":{"value":value,"version":1,"schema_version":1}})
+                                }
+                            }
+                        }
+                        CLIENT_VERIFY => {
+                            self.verified += 1;
+                            assert!(!frame.payload.is_empty());
+                            write_frame(
+                                &mut self.io,
+                                &Frame {
+                                    message: Message::Result {
+                                        id,
+                                        result: json!({}),
+                                    },
+                                    payload: serde_json::to_vec(&json!({"client_key_id":"k"}))
+                                        .unwrap(),
+                                },
+                            )
+                            .await
+                            .unwrap();
+                            continue;
+                        }
+                        AFFINITY_LOOKUP => {
+                            assert_eq!(params["key"], "session");
+                            json!({"account_id":null})
+                        }
+                        NEXT_METHOD => {
+                            assert!(frame.payload.is_empty());
+                            self.next = Some(params);
+                            if stage == Stage::Http {
+                                json!({"status":200,"version":"HTTP/1.1","headers":[],"body":{"kind":"empty"},"session":false})
+                            } else {
+                                json!({"status":200,"protocol":"openai","response":"passed"})
+                            }
+                        }
+                        _ => panic!("unexpected callback {method}"),
+                    };
+                    Frame::control(Message::Result { id, result })
+                }
+                Message::Error { error, .. } => panic!("SDK error {error:?}"),
+                other => panic!("unexpected frame {other:?}"),
+            };
+            write_frame(&mut self.io, &reply).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn fleet_headers_removed_twice_without_reading_body() {
+    let mut host = Host::start().await;
+    let headers = [
+        h("X-Fleet-Line", "route"),
+        h("x-fleet-edge-secret", "fixture"),
+        h("X-Fleet-Custom", "a"),
+        h("x-fLEET-custom", "b"),
+        h("accept", "ok"),
+    ];
+    host.call(Stage::Http, http("/v1/responses", &headers), &headers)
+        .await;
+    let next = host.next.as_ref().unwrap();
+    assert_eq!(next["headers"], json!([h("accept", "ok")]));
+    assert_eq!(next["body"], json!({"kind":"handle","handle":"untouched"}));
+    host.call(Stage::Request, request(&headers), &headers).await;
+    let next = host.next.as_ref().unwrap();
+    assert_eq!(next["body"], "preserve");
+    assert_eq!(next["settings"]["fast_mode"], "disabled");
+    let mutations = next["header_mutations"].as_array().unwrap();
+    assert_eq!(mutations.len(), 3);
+    for name in ["X-Fleet-Line", "x-fleet-edge-secret", "X-Fleet-Custom"] {
+        assert!(mutations.contains(&json!({"operation":"remove","name":name})));
+    }
+}
+
+#[tokio::test]
+async fn websocket_rechecks_original_line_each_round() {
+    let mut host = Host::start().await;
+    let original = [h("X-Fleet-Line", "route")];
+    for _ in 0..2 {
+        let result = host.call(Stage::Request, request(&[]), &original).await;
+        assert_eq!(result["response"], "passed");
+    }
+    host.member["line_grants"]["route"]["enabled"] = json!(false);
+    let result = host.call(Stage::Request, request(&[]), &original).await;
+    assert_eq!(result["status"], 403);
+    assert!(host.next.is_none());
+}
+
+#[tokio::test]
+async fn group_member_billing_and_store_gates() {
+    let mut host = Host::start().await;
+    let mut empty = request(&[]);
+    empty["account_group_ids"] = json!([]);
+    assert_eq!(host.call(Stage::Request, empty, &[]).await["status"], 403);
+    let mut unknown = request(&[]);
+    unknown["client_key_id"] = json!("unknown");
+    assert_eq!(host.call(Stage::Request, unknown, &[]).await["status"], 403);
+    host.member["enabled"] = json!(false);
+    assert_eq!(
+        host.call(Stage::Request, request(&[]), &[]).await["status"],
+        403
+    );
+    host.member = member();
+    host.member["billing_pending"] = json!([{"pool_id":"a"}]);
+    assert_eq!(
+        host.call(Stage::Request, request(&[]), &[]).await["status"],
+        403
+    );
+    host.member["billing_pending"] = json!([{"pool_id":"elsewhere"}]);
+    assert_eq!(
+        host.call(Stage::Request, request(&[]), &[]).await["response"],
+        "passed"
+    );
+    host.offline = true;
+    assert_eq!(
+        host.call(Stage::Request, request(&[]), &[]).await["status"],
+        503
+    );
+}
+
+#[tokio::test]
+async fn edge_rejects_before_verify() {
+    let mut host = Host::start().await;
+    let uri = "/internal/edge-auth?line=route";
+    for bad in [
+        "",
+        " Basic a",
+        "Basic a",
+        " Bearer a",
+        "Bearer a ",
+        "Bearer  a",
+        "Bearer a\tb",
+        "Bearer a,b",
+        "Bearer ",
+    ] {
+        let headers = [h("x-fleet-edge-secret", "fixture"), h("Authorization", bad)];
+        assert_eq!(
+            host.call(Stage::Http, http(uri, &headers), &[]).await["status"],
+            401
+        );
+    }
+    let secret = h("x-fleet-edge-secret", "fixture");
+    let auth = h("Authorization", "Bearer test");
+    for headers in [
+        vec![secret.clone()],
+        vec![secret, auth.clone(), h("authorization", "Bearer test")],
+        vec![h("x-fleet-edge-secret", "wrong"), auth],
+    ] {
+        assert_eq!(
+            host.call(Stage::Http, http(uri, &headers), &[]).await["status"],
+            401
+        );
+    }
+    assert_eq!(host.verified, 0);
+}
+
+#[tokio::test]
+async fn edge_ready_identity_and_dynamic_lines_and_members() {
+    let mut host = Host::start().await;
+    let headers = [
+        h("x-fleet-edge-secret", "fixture"),
+        h("Authorization", "Bearer test"),
+    ];
+    let ready = http("/internal/edge-auth?mode=public-ready", &headers[..1]);
+    let verified = h("X-Fleet-Edge-Verified", "1");
+    let result = host.call(Stage::Http, ready.clone(), &[]).await;
+    assert_eq!(result["status"], 204);
+    assert_eq!(result["headers"], json!([verified]));
+    assert_eq!(host.verified, 0);
+    let auth = http("/internal/edge-auth?line=route", &headers);
+    let result = host.call(Stage::Http, auth.clone(), &[]).await;
+    assert_eq!(result["status"], 204);
+    assert_eq!(
+        result["headers"],
+        json!([verified, h("X-Fleet-Edge-User", "k")])
+    );
+    host.lines["lines"]["route"]["maintenance"] = json!(true);
+    assert_eq!(
+        host.call(Stage::Http, auth.clone(), &[]).await["status"],
+        403
+    );
+    host.lines["lines"] = json!({});
+    assert_eq!(
+        host.call(Stage::Http, auth.clone(), &[]).await["status"],
+        403
+    );
+    host.lines = lines();
+    host.member = Value::Null;
+    assert_eq!(
+        host.call(Stage::Http, auth.clone(), &[]).await["status"],
+        403
+    );
+    host.member = member();
+    assert_eq!(
+        host.call(Stage::Http, auth.clone(), &[]).await["status"],
+        204
+    );
+    host.source = None;
+    assert_eq!(
+        host.call(Stage::Http, auth.clone(), &[]).await["status"],
+        403
+    );
+    host.source = Some("local".into());
+    host.offline = true;
+    assert_eq!(host.call(Stage::Http, auth, &[]).await["status"], 503);
+    assert_eq!(host.call(Stage::Http, ready, &[]).await["status"], 503);
+}
+
+#[tokio::test]
+async fn edge_line_header_and_expired_grant() {
+    let mut host = Host::start().await;
+    let auth = http(
+        "/internal/edge-auth",
+        &[
+            h("x-fleet-edge-secret", "fixture"),
+            h("Authorization", "Bearer test"),
+            h("X-Fleet-Line", "route"),
+        ],
+    );
+    assert_eq!(
+        host.call(Stage::Http, auth.clone(), &[]).await["status"],
+        204
+    );
+    host.member["line_grants"]["route"]["expires_at_ms"] = json!(0);
+    assert_eq!(host.call(Stage::Http, auth, &[]).await["status"], 403);
+}
+
+#[tokio::test]
+async fn usage_assets_are_local() {
+    let mut host = Host::start().await;
+    for path in [
+        "/carpool-usage",
+        "/carpool-usage/app.css",
+        "/carpool-usage/app.js",
+    ] {
+        let mut req = http(path, &[]);
+        req["request"]["method"] = json!("GET");
+        let result = host.call(Stage::Http, req, &[]).await;
+        assert!(!host.response.is_empty());
+        assert_eq!(result["status"], 200);
+        assert!(host.next.is_none());
+    }
+}
+
+#[tokio::test]
+async fn timed_fast_and_turn_state_reach_scheduler() {
+    let mut host = Host::start().await;
+    for (until, mode) in [(i64::MAX, "enabled"), (0, "default")] {
+        host.member["fast_policy"] = json!({"allowed":true,"mode":"timed","until_ms":until});
+        host.call(
+            Stage::Request,
+            request(&[]),
+            &[h("conversation_id", "session"), h("x-codex-turn-state", "")],
+        )
+        .await;
+        assert_eq!(host.next.as_ref().unwrap()["settings"]["fast_mode"], mode);
+        let result = host
+            .call(Stage::Scheduling, json!(schedule_request()), &[])
+            .await;
+        assert_eq!(result["decision"], "reject");
+    }
+    host.call(Stage::Request, request(&[h("session_id", "session")]), &[])
+        .await;
+    let result = host
+        .call(Stage::Scheduling, json!(schedule_request()), &[])
+        .await;
+    assert_eq!(result["decision"], "delegate_filtered");
+    assert_eq!(
+        result["exclude_account_ids"],
+        json!(["one", "three", "other"])
+    );
+}
+
+#[tokio::test]
+async fn settings_must_be_an_object() {
+    let mut host = Host::start().await;
+    for v in [Value::Null, json!(1), json!([])] {
+        let mut req = request(&[]);
+        req["settings"] = v;
+        assert_eq!(host.call(Stage::Request, req, &[]).await["status"], 503);
+        assert!(host.next.is_none());
+    }
+}
+
+#[tokio::test]
+async fn portal_session_csrf_and_rate() {
+    let login = http(
+        "/carpool-usage/api/login",
+        &[h("Authorization", "Bearer test")],
+    );
+    let mut unconfigured = Host::start().await;
+    assert_eq!(
+        unconfigured.call(Stage::Http, login.clone(), &[]).await["status"],
+        503
+    );
+    let mut host = Host::configured(json!({"sessionCookieSecret":"test-signature"})).await;
+    let result = host.call(Stage::Http, login.clone(), &[]).await;
+    assert_eq!(result["status"], 204);
+    let cookie: MiddlewareHeader = serde_json::from_value(result["headers"][0].clone()).unwrap();
+    let raw = String::from_utf8(cookie.value).unwrap();
+    assert!(raw.contains("HttpOnly; Secure; SameSite=Lax"));
+    let value = raw.split(';').next().unwrap();
+    let mut me = http("/carpool-usage/api/me", &[h("cookie", value)]);
+    me["request"]["method"] = json!("GET");
+    assert_eq!(host.call(Stage::Http, me.clone(), &[]).await["status"], 200);
+    let body: Value = serde_json::from_slice(&host.response).unwrap();
+    assert_eq!(body["providers"]["p"][0]["remaining_usd"], 50.);
+    assert!(body.get("client_key_id").is_none());
+    me["request"]["headers"] = json!([h("cookie", &format!("{value}a"))]);
+    assert_eq!(host.call(Stage::Http, me, &[]).await["status"], 401);
+    let logout = "/carpool-usage/api/logout";
+    for (origin, site, status) in [
+        ("https://wrong", "same-origin", 403),
+        ("https://local", "cross-site", 403),
+        ("https://local", "same-origin", 204),
+    ] {
+        let req = http(
+            logout,
+            &[
+                h("host", "local"),
+                h("origin", origin),
+                h("Sec-Fetch-Site", site),
+            ],
+        );
+        let result = host.call(Stage::Http, req, &[]).await;
+        assert_eq!(result["status"], status);
+        if status == 204 {
+            let cleared: MiddlewareHeader =
+                serde_json::from_value(result["headers"][0].clone()).unwrap();
+            assert!(
+                String::from_utf8(cleared.value)
+                    .unwrap()
+                    .contains("Max-Age=0")
+            );
+        }
+    }
+    for _ in 0..4 {
+        assert_eq!(
+            host.call(Stage::Http, login.clone(), &[]).await["status"],
+            204
+        );
+    }
+    assert_eq!(host.call(Stage::Http, login, &[]).await["status"], 429);
+}
+
+#[tokio::test]
+async fn maintenance_recovers_missing_event_without_double_charging() {
+    let mut host = Host::start().await;
+    let at = crate::handlers::now_ms() - 600;
+    let event = json!({"event":"request_completed","data":{"event_id":"event","request_id":"r","config_revision":1,"operation":"responses",
+        "client_key_id":"k","account_id":"one","provider":"p","completed_at_ms":at,
+        "terminal":{"outcome":"succeeded","send_state":"sent","attempt_count":1},
+        "usage":{"cost":{"source":"calculated","status":"known","total":{"amount":"3","currency":"USD"}}}}});
+    for _ in 0..2 {
+        host.call(Stage::Observation, event.clone(), &[]).await;
+    }
+    for id in ["r", "lost"] {
+        host.scans.push(json!({"kind":"record","value":{"id":id,"routing_group_refs":[],"recovered":false,"request_counted":true,"usage_counted":true,
+            "data":{"client_key_ref":"k","account_ref":"one","provider":"p","operation":"responses","protocol":"openai","endpoint":"responses",
+            "client_transport":"http","started_at_ms":at-10,"completed_at_ms":at,"outcome":"succeeded","tokens":{},
+            "cost":{"kind":"known","source":"calculated","amount":"3","currency":"USD"}}}}));
+    }
+    for _ in 0..2 {
+        host.call(Stage::Maintenance, json!({}), &[]).await;
+    }
+    let (journal, _) = &host
+        .records
+        .iter()
+        .find(|((_, key), _)| key.starts_with("usage."))
+        .unwrap()
+        .1;
+    assert_eq!(journal["entries"].as_object().unwrap().len(), 2);
+    assert_eq!(journal["entries"]["lost"]["usd"], 3.);
+    assert_eq!(journal["entries"]["r"]["event"], "event");
+}
+
+#[tokio::test]
+async fn reconcile_quota_price_and_oauth_rotation() {
+    let mut host = Host::start().await;
+    let mut policy = pool("one");
+    policy["account_epochs"]["one"] = json!("1");
+    policy["default_account_prior_usd"] = json!(0.);
+    host.records
+        .insert(("pools".into(), "a".into()), (policy, 1));
+    host.records.insert(
+        ("ledgers".into(), "index".into()),
+        (json!({"members":["k"],"pools":["a"]}), 1),
+    );
+    let pricing = ("pricing".into(), "matrix".into());
+    host.records.insert(pricing.clone(), (super::prices(), 1));
+    host.call(Stage::Maintenance, json!({}), &[]).await;
+    let c = &host.records[&("ledgers".into(), "active.one.1".into())].0;
+    assert_eq!(c["capacity"], 1766.);
+    assert_eq!(c["unattributed_external"], 2.);
+    assert_eq!(
+        host.records[&pricing].0["rows"][0]["covered"],
+        json!(["default"])
+    );
+    host.member["fast_policy"] = json!({"allowed":true,"mode":"enabled"});
+    host.call(Stage::Request, request(&[]), &[]).await;
+    assert_eq!(
+        host.call(Stage::Scheduling, json!(schedule_request()), &[])
+            .await["decision"],
+        "reject"
+    );
+    host.identity = "changed".into();
+    host.call(Stage::Maintenance, json!({}), &[]).await;
+    assert_eq!(
+        host.records[&("pools".into(), "a".into())].0["account_epochs"]["one"],
+        "2"
+    );
+    assert!(
+        !host
+            .records
+            .contains_key(&("ledgers".into(), "active.one.2".into()))
+    );
+}
+
+#[tokio::test]
+async fn management_registration_and_version_conflict() {
+    let mut host = Host::start().await;
+    host.call(Stage::Registration, json!({}), &[]).await;
+    let registration: Value = serde_json::from_slice(&host.response).unwrap();
+    assert_eq!(registration["pages"][0]["entry"], "web/admin/index.html");
+    assert_eq!(registration["routes"].as_array().unwrap().len(), 12);
+    let edit = json!({"request":{"method":"POST","path":"/api/lines","query":"","content_type":"application/json"},
+        "edit":{"id":"registry","version":1,"value":lines()}});
+    assert_eq!(
+        host.call(Stage::Management, edit.clone(), &[]).await["status"],
+        200
+    );
+    assert_eq!(host.call(Stage::Management, edit, &[]).await["status"], 409);
+    let log = &host
+        .records
+        .iter()
+        .find(|((ns, _), _)| ns == "audit")
+        .unwrap()
+        .1;
+    assert_eq!(log.0["entries"].as_array().unwrap().len(), 1);
+}

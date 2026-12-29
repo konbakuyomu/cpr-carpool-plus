@@ -1,0 +1,34 @@
+:root{color-scheme:light;--bg:#f5f7fa;--card:#fff;--ink:#182537;--dim:#59697f;--line:#dee5ec;--accent:#096b61;--wash:#def4ed;--danger:#ae372b}
+:root[data-theme=dark]{color-scheme:dark;--bg:#111820;--card:#1b2532;--ink:#eef4f7;--dim:#adbed0;--line:#324252;--accent:#80e2cc;--wash:#16413e;--danger:#ffb5ab}
+*{box-sizing:border-box}
+body{margin:0;min-height:inherit;background:var(--bg);color:var(--ink);font:14px/1.55 system-ui,sans-serif}
+main{max-width:1180px;margin:auto;padding:clamp(12px,3vw,32px)}
+header,nav,.bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+h1,h2{margin:.25rem 0;font-size:1.5rem;letter-spacing:.03em}
+h2{font-size:1.05rem}
+small,p{color:var(--dim)}
+button,select,input,textarea{border:1px solid var(--line);background:var(--card);border-radius:7px;padding:8px 13px;color:inherit;font:inherit}
+button{cursor:pointer;white-space:nowrap}
+button:hover,button:focus-visible{border-color:var(--accent)}
+.primary,nav button[aria-selected=true]{background:var(--accent);color:var(--card);border-color:var(--accent)}
+nav{justify-content:flex-start;margin-top:22px;border-bottom:1px solid var(--line);padding-bottom:12px}
+nav button{background:transparent;border-color:transparent}
+#metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:12px;margin:18px 0}
+article,.grid,dialog{border-radius:12px;border:1px solid var(--line);background:var(--card);padding:16px;color:inherit}
+strong{display:block;font-weight:600;font-size:1.7rem;font-variant-numeric:tabular-nums}
+.grid{padding:0;overflow:auto;margin:12px 0 22px}
+table{border-collapse:collapse;width:100%;text-align:left;font-variant-numeric:tabular-nums}
+th,td{padding:12px 16px;border-bottom:1px solid var(--line);overflow-wrap:anywhere;min-width:86px}
+th{color:var(--dim);font-size:.82rem;font-weight:500}
+tr:last-child td{border-bottom:0}
+tbody tr:hover{background:var(--bg)}
+.grid p{padding:12px;text-align:center}
+dialog{width:min(94%,640px);max-height:85dvh}
+dialog::backdrop{background:#07162470}
+label{display:block;color:var(--dim);margin-top:12px}
+input:not([type=checkbox]),select,textarea{display:block;width:100%;color:var(--ink);margin-top:4px}
+input[type=checkbox]{accent-color:var(--accent);margin-left:12px}
+textarea{font:13px/1.5 monospace;min-height:7rem;resize:vertical}
+[role=alert],.error{color:var(--danger)}
+.badge{background:var(--wash);color:var(--accent);border-radius:5px;padding:3px 7px}
+@media(max-width:560px){nav{gap:2px}nav button{padding:7px}th,td{padding:9px}}

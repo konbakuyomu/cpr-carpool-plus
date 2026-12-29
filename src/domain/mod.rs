@@ -1,0 +1,187 @@
+mod store;
+#[cfg(test)]
+pub use store::MemoryStore;
+pub use store::{PolicyStore, metadata};
+
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Mutex,
+};
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Config {
+    pub edge_auth_secret: Option<String>,
+    pub session_cookie_secret: Option<String>,
+    #[serde(default)]
+    pub trusted_internal_sources: Vec<String>,
+    pub optional_new_api_budget_view_path: Option<String>,
+    pub default_prior_pro_usd: Option<f64>,
+    pub default_prior_plus_usd: Option<f64>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeteringMode {
+    QuotaPercent,
+    #[serde(rename = "usd_rolling_7d")]
+    UsdRolling7d,
+    Unlimited,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolTopology {
+    Exclusive,
+    SingleCarpool,
+    WeightedMulti,
+}
+
+// pools 的记录键就是 CPR group_id。
+#[derive(Deserialize, Serialize)]
+pub struct Pool {
+    pub metering_mode: MeteringMode,
+    pub pool_topology: PoolTopology,
+    pub selection_hint: Option<String>,
+    pub allow_backup_lend: bool,
+    pub provider_id: String,
+    pub default_account_prior_usd: f64,
+    pub account_epochs: BTreeMap<String, String>,
+    pub version: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct MemberPolicy {
+    pub display_name: String,
+    pub enabled: bool,
+    pub provider_policies: BTreeMap<String, ProviderMemberPolicy>,
+    pub fast_policy: FastPolicy,
+    pub line_grants: BTreeMap<String, LineGrant>,
+    pub billing_pending: Vec<PendingBillingHold>,
+    pub budget_subject: Option<String>,
+    pub version: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct ProviderMemberPolicy {
+    pub primary_pool_id: String,
+    pub share_percent: f64,
+    pub is_owner: bool,
+    pub temporary_relax_until_ms: Option<i64>,
+    pub backup_pools: Vec<BackupPoolGrant>,
+    pub outside_pool_rolling_7d_usd_limit: Option<f64>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct BackupPoolGrant {
+    pub pool_id: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct PendingBillingHold {
+    pub pool_id: String,
+    pub request_id: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct FastPolicy {
+    pub allowed: bool,
+    pub mode: FastMode,
+    pub until_ms: Option<i64>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FastMode {
+    Disabled,
+    Default,
+    Enabled,
+    Timed,
+}
+
+impl FastPolicy {
+    pub fn effective(&self, now: i64) -> &'static str {
+        if !self.allowed {
+            return "disabled";
+        }
+        match self.mode {
+            FastMode::Disabled => "disabled",
+            FastMode::Enabled => "enabled",
+            FastMode::Timed if self.until_ms.is_some_and(|end| now < end) => "enabled",
+            FastMode::Default | FastMode::Timed => "default",
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct LineGrant {
+    pub enabled: bool,
+    pub expires_at_ms: Option<i64>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct EdgeLineRegistry {
+    pub lines: BTreeMap<String, EdgeLineConfig>,
+    pub version: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct EdgeLineConfig {
+    pub id: String,
+    pub display_name: String,
+    pub enabled: bool,
+    pub maintenance: bool,
+    pub note: Option<String>,
+}
+
+impl EdgeLineRegistry {
+    pub fn permits(&self, member: &MemberPolicy, id: &str, now: i64) -> bool {
+        self.lines
+            .get(id)
+            .is_some_and(|line| line.enabled && !line.maintenance)
+            && member.line_grants.get(id).is_some_and(|grant| {
+                grant.enabled && grant.expires_at_ms.is_none_or(|end| now < end)
+            })
+    }
+}
+
+#[derive(Clone)]
+pub struct RequestDecisionContext {
+    pub client_key_id: String,
+    pub account_group_ids: Vec<String>,
+    pub session_id: Option<String>,
+    pub has_turn_state: bool,
+    pub created_at_ms: i64,
+}
+
+#[derive(Default)]
+pub struct DecisionCache(Mutex<HashMap<String, RequestDecisionContext>>);
+
+impl DecisionCache {
+    pub const TTL_MS: i64 = 60_000;
+    pub const CAPACITY: usize = 4096;
+
+    pub fn insert(&self, id: String, context: RequestDecisionContext) {
+        let mut map = self.0.lock().unwrap();
+        if map.len() == Self::CAPACITY && !map.contains_key(&id) {
+            let oldest = map
+                .iter()
+                .min_by_key(|(_, c)| c.created_at_ms)
+                .unwrap()
+                .0
+                .clone();
+            map.remove(&oldest);
+        }
+        map.insert(id, context);
+    }
+
+    pub fn get(&self, id: &str, now: i64) -> Option<RequestDecisionContext> {
+        let mut map = self.0.lock().unwrap();
+        if now - map.get(id)?.created_at_ms >= Self::TTL_MS {
+            map.remove(id);
+            return None;
+        }
+        map.get(id).cloned()
+    }
+}
