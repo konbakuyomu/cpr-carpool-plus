@@ -24,7 +24,8 @@
     </form>
   </section>
 
-  <section id="receiptSlip" class="slip balance-slip hidden">
+  <div id="desk" class="desk hidden">
+    <aside id="receiptSlip" class="slip balance" aria-label="余额单">
     <div class="bal-head">
       <h1>我的用量小票</h1>
       <div class="bal-actions">
@@ -41,8 +42,106 @@
     </div>
     <div id="receipt"></div>
     <footer class="slip-foot"><span>个人用量小票</span><span class="num">USD</span></footer>
-  </section>
+    </aside>
+    <div class="desk-main slip">
+      <div class="tabs" role="tablist" aria-label="用量查询">
+        <button role="tab" id="statsTab" data-tab="stats" aria-controls="stats" aria-selected="true">用量统计</button>
+        <button role="tab" id="ledgerTab" data-tab="ledger" aria-controls="ledger" aria-selected="false" tabindex="-1">每日账本</button>
+        <button role="tab" id="rollTab" data-tab="roll" aria-controls="roll" aria-selected="false" tabindex="-1">消费明细</button>
+      </div>
+      <section id="stats" class="history" role="tabpanel" aria-labelledby="statsTab">
+        <div class="view-tools">
+          <div class="seg stats-ranges" role="group" aria-label="统计时段">
+            <button class="seg-btn" data-stats-range="today" aria-pressed="true">今天</button>
+            <button class="seg-btn" data-stats-range="24h" aria-pressed="false">24 小时</button>
+            <button class="seg-btn" data-stats-range="7d" aria-pressed="false">近 7 天</button>
+            <button class="seg-btn" data-stats-range="14d" aria-pressed="false">近 14 天</button>
+            <button class="seg-btn" data-stats-range="30d" aria-pressed="false">近 30 天</button>
+          </div>
+          <div class="scope-line">
+            <span id="statsZone"></span><span id="statsUpdated"></span>
+            <button id="scopeButton" aria-expanded="false" aria-controls="historyScope">统计口径 ⓘ</button>
+          </div>
+        </div>
+        <p id="historyScope" class="scope-note" hidden>按请求开始时间统计，取消不计入失败，待核算单列 · 缓存约 1 分钟</p>
+        <div id="statsStatus" class="roll-scope" role="status"></div>
+        <div id="statsBody" class="hidden">
+          <div id="statsSummary"></div>
+          <figure class="stats-block">
+            <figcaption class="act-cap">
+              <span><span id="statsTitle"></span> · <span id="statsPeak" class="trend-peak num"></span></span>
+              <span class="seg" role="group" aria-label="趋势指标">
+                <button class="seg-btn" data-stats-metric="cost" aria-pressed="true">费用</button>
+                <button class="seg-btn" data-stats-metric="total_tokens" aria-pressed="false">Tokens</button>
+                <button class="seg-btn" data-stats-metric="calls" aria-pressed="false">调用数</button>
+              </span>
+            </figcaption>
+            <div id="statsPlot" class="trend-plot" tabindex="0" role="group" aria-label="用量趋势，用左右方向键逐个查看" aria-describedby="statsTip"></div>
+            <div id="statsAxis" class="trend-axis num"></div>
+            <output id="statsTip" class="trend-tip" aria-live="polite"></output>
+          </figure>
+          <div class="stats-block">
+            <h3 class="act-cap">按模型拆解</h3>
+            <div id="statsModels"></div>
+          </div>
+        </div>
+      </section>
+      <section id="ledger" role="tabpanel" aria-labelledby="ledgerTab" hidden>
+        <div class="view-tools ledger-tools">
+          <div class="seg" role="group" aria-label="账本视图">
+            <button class="seg-btn" data-ledger-view="list" aria-pressed="true">列表</button>
+            <button class="seg-btn" data-ledger-view="heat" aria-pressed="false">热力图</button>
+          </div>
+          <span class="roll-scope"><span id="ledgerSpan"></span><span id="ledgerZone"></span></span>
+          <label id="zeroOption" class="roll-scope"><input id="hideZeroDays" type="checkbox"> 隐藏零消费日</label>
+        </div>
+        <div id="ledgerList" class="history">
+          <table class="ledger-table" aria-label="全部每日账本">
+            <thead><tr><th>日期</th><th>费用</th><th>调用</th><th>总 Tokens</th><th>缓存命中率</th></tr></thead>
+            <tbody id="ledgerDays"></tbody>
+          </table>
+          <div id="ledgerStatus" class="roll-scope" role="status"></div>
+          <button id="ledgerMore" class="btn small hidden">加载更早 90 天</button>
+        </div>
+        <div id="heatStatus" class="roll-scope" role="status"></div>
+        <div id="activity" class="activity hidden">
+          <div id="activityScope" class="roll-scope"></div>
+          <figure class="act-week">
+            <figcaption class="act-cap"><span>近 7 天 · 每小时</span><span id="weekLegend"></span></figcaption>
+            <div id="weekHeat" class="week-heat" tabindex="0" role="group" aria-label="近 7 天每小时花费" aria-describedby="heatTip"></div>
+          </figure>
+          <div class="act-foot">
+            <figure class="act-cal">
+              <figcaption class="act-cap"><span>近 13 周 · 每天</span><span id="calLegend"></span></figcaption>
+              <div id="calHeat" class="cal-heat" tabindex="0" role="group" aria-label="近 13 周每天花费" aria-describedby="heatTip"></div>
+            </figure>
+            <dl id="actFacts" class="act-facts"></dl>
+          </div>
+          <output id="heatTip" class="trend-tip heat-tip" aria-live="polite"></output>
+        </div>
+      </section>
+
+      <section id="roll" class="roll" role="tabpanel" aria-labelledby="rollTab" hidden>
+        <div class="roll-head">
+          <div>
+            <div id="rollScope" class="roll-scope"></div>
+          </div>
+          <div class="roll-tools">
+            <div class="seg" role="group" aria-label="按状态筛选">
+              <button class="seg-btn" type="button" data-filter="all" aria-pressed="true">全部</button>
+              <button class="seg-btn" type="button" data-filter="failed" aria-pressed="false">只看失败<span id="failedCount" class="seg-count"></span></button>
+            </div>
+            <label><span class="visually-hidden">按模型筛选</span><select id="modelFilter" class="select"><option value="">全部模型</option></select></label>
+          </div>
+        </div>
+        <div id="rollNotice" class="notice" role="status"></div>
+        <ol id="lines" class="lines"></ol>
+        <div id="rollFoot" class="roll-foot"></div>
+      </section>
+    </div>
+  </div>
 </main>
-<script src="/carpool-usage/app.js"></script>
+<script defer src="/carpool-usage/history.js"></script>
+<script defer src="/carpool-usage/app.js"></script>
 </body>
 </html>

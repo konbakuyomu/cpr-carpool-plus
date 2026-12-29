@@ -1,6 +1,7 @@
 pub mod http;
 pub mod management;
 pub mod portal;
+mod portal_history;
 pub mod request;
 pub mod scheduler;
 

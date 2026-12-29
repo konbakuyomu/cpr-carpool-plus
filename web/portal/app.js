@@ -302,23 +302,28 @@ function render(data) {
 function showSlip(id) {
   el('boot').classList.add('hidden')
   el('loginSlip').classList.toggle('hidden', id !== 'loginSlip')
-  el('receiptSlip').classList.toggle('hidden', id !== 'receiptSlip')
+  el('desk').classList.toggle('hidden', id !== 'desk')
 }
-async function run(action, options, onLogin) {
+function signedOut() {
+  clearKey()
+  clearInterval(clock)
+  page.replaceChildren()
+  el('member').textContent = ''
+  el('err').textContent = ''
+  showSlip('loginSlip')
+  document.dispatchEvent(new CustomEvent('cpr:logout'))
+}
+document.addEventListener('cpr:unauthorized', signedOut)
+async function run(action, options, onLogin, force = false) {
   if (action === 'logout') clearKey()
-  const buttons = document.querySelectorAll('button:enabled')
+  const buttons = document.querySelectorAll('#loginSlip button:enabled, #receiptSlip button:enabled')
   buttons.forEach(b => { b.disabled = true })
   el('refresh').classList.add('is-syncing')
   setLive('info', '同步中…')
   try {
     const r = await fetch('/carpool-usage/api/' + action, options)
-    if (r.status === 401) clearKey()
     if ((action === 'logout' && r.ok) || r.status === 401) {
-      clearInterval(clock)
-      page.replaceChildren()
-      el('member').textContent = ''
-      el('err').textContent = ''
-      showSlip('loginSlip')
+      signedOut()
       if (action !== 'login') return
     }
     if (!r.ok) throw Error(({401:'认证失败',403:'当前操作未获授权',409:'策略已更新，请刷新页面',
@@ -327,12 +332,13 @@ async function run(action, options, onLogin) {
     const data = await r.json()
     render(data)
     el('err').textContent = ''
-    showSlip('receiptSlip')
+    showSlip('desk')
+    if (action === 'me') document.dispatchEvent(new CustomEvent('cpr:auth', { detail: { force } }))
     setLive('ok', '已同步 · ' + new Date().toLocaleTimeString())
     return true
   } catch (err) {
     setLive('bad', err.message)
-    if (el('receiptSlip').classList.contains('hidden')) {
+    if (el('desk').classList.contains('hidden')) {
       showSlip('loginSlip')
       el('err').textContent = err.message
     }
@@ -375,7 +381,7 @@ function login(e, action, label) {
   })
 }
 el('login').onsubmit = login
-el('refresh').onclick = () => run('me')
+el('refresh').onclick = () => run('me', undefined, undefined, true)
 el('logout').onclick = () => run('logout', {method:'POST'})
 run('me')
 })()

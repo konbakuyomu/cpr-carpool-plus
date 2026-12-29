@@ -275,6 +275,13 @@ pub async fn handle(
                 include_bytes!("../../web/portal/app.js"),
             ));
         }
+        ("GET", "/carpool-usage/history.js") => {
+            return Ok(response(
+                200,
+                "text/javascript",
+                include_bytes!("../../web/portal/history.js"),
+            ));
+        }
         ("POST", "/carpool-usage/api/logout" | "/carpool-usage/api/fast") => {
             let host = get("host").map_err(|_| 403u16)?;
             if get("origin").map_err(|_| 403u16)? != format!("https://{host}")
@@ -286,7 +293,15 @@ pub async fn handle(
                 return Ok(cookie("", 0));
             }
         }
-        ("POST", "/carpool-usage/api/login") | ("GET", "/carpool-usage/api/me") => {}
+        ("POST", "/carpool-usage/api/login")
+        | (
+            "GET",
+            "/carpool-usage/api/me"
+            | "/carpool-usage/api/stats"
+            | "/carpool-usage/api/ledger"
+            | "/carpool-usage/api/heatmap"
+            | "/carpool-usage/api/records",
+        ) => {}
         _ => return Err(404),
     }
     let key = config
@@ -369,7 +384,12 @@ pub async fn handle(
             }
         })?;
     }
-    let body = receipt(host, config, &id, member, now).await?;
+    let body = match path {
+        "/carpool-usage/api/me" | "/carpool-usage/api/fast" => {
+            receipt(host, config, &id, member, now).await?
+        }
+        endpoint => super::portal_history::handle(host, &id, endpoint, query, now).await?,
+    };
     Ok(response(
         200,
         "application/json",

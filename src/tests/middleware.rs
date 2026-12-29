@@ -371,7 +371,25 @@ impl Host {
                             json!({"Ok":{"items":estimates}})
                         }
                         "host.usage.records.scan" => {
-                            let batch = json!({"reader":null,"batch":{"observation":{"generated_at_ms":1,"analytics":null,"total_groups":null},"items":self.scans,"complete":true}});
+                            let query: gateway_plugin_sdk::call::services::usage::ScanUsageRecords =
+                                serde_json::from_slice(&frame.payload).unwrap();
+                            let f = query.filter.records;
+                            let items: Vec<_> = self
+                                .scans
+                                .iter()
+                                .filter(|item| {
+                                    let d = &item["value"]["data"];
+                                    let at = d["started_at_ms"].as_i64().unwrap();
+                                    (f.start_ms..f.end_ms).contains(&at)
+                                        && f.client_key_ref
+                                            .as_deref()
+                                            .is_none_or(|key| d["client_key_ref"] == key)
+                                        && f.model
+                                            .as_deref()
+                                            .is_none_or(|model| d["model"] == model)
+                                })
+                                .collect();
+                            let batch = json!({"reader":null,"batch":{"observation":{"generated_at_ms":1,"analytics":null,"total_groups":null},"items":items,"complete":true}});
                             write_frame(
                                 &mut self.io,
                                 &Frame {
@@ -647,6 +665,7 @@ async fn usage_assets_are_local() {
         "/carpool-usage",
         "/carpool-usage/app.css",
         "/carpool-usage/app.js",
+        "/carpool-usage/history.js",
     ] {
         let mut req = http(path, &[]);
         req["request"]["method"] = json!("GET");
@@ -655,6 +674,173 @@ async fn usage_assets_are_local() {
         assert_eq!(result["status"], 200);
         assert!(host.next.is_none());
     }
+}
+
+#[tokio::test]
+async fn portal_history_endpoints_and_isolation() {
+    use crate::ledger::DAY;
+
+    fn get(path: &str, headers: &[MiddlewareHeader]) -> Value {
+        let mut req = http(&format!("/carpool-usage/api/{path}"), headers);
+        req["request"]["method"] = json!("GET");
+        req
+    }
+    async fn read(host: &mut Host, cookie: &str, path: &str) -> Value {
+        let result = host
+            .call(Stage::Http, get(path, &[h("cookie", cookie)]), &[])
+            .await;
+        assert_eq!(result["status"], 200, "{path}");
+        let body = std::str::from_utf8(&host.response).unwrap();
+        for denied in [
+            "account_ref",
+            "routing_group_refs",
+            "routing_scope",
+            "user_agent",
+            "other_member",
+            "private-data",
+        ] {
+            assert!(!body.contains(denied), "{path}: {denied}");
+        }
+        serde_json::from_str(body).unwrap()
+    }
+
+    let mut host = Host::configured(json!({"sessionCookieSecret":"test-signature"})).await;
+    for path in ["stats", "ledger", "heatmap", "records"] {
+        assert_eq!(
+            host.call(Stage::Http, get(path, &[]), &[]).await["status"],
+            401
+        );
+    }
+    let login = http(
+        "/carpool-usage/api/login",
+        &[h("Authorization", "Bearer test")],
+    );
+    let result = host.call(Stage::Http, login, &[]).await;
+    assert_eq!(result["status"], 204);
+    let header: MiddlewareHeader = serde_json::from_value(result["headers"][0].clone()).unwrap();
+    let raw = String::from_utf8(header.value).unwrap();
+    let cookie = raw.split(';').next().unwrap();
+    let at = host.at;
+    // 让样本落在当地中午，避免测试跨过当地零点。
+    let offset = at.rem_euclid(DAY) / 60_000 - 720;
+    let tz = format!("tz_offset={offset}&client_key_ref=other_member");
+    for (id, age, outcome, model) in [
+        ("older", 12, "succeeded", "old"),
+        ("yesterday", 1, "succeeded", "m"),
+        ("a", 0, "succeeded", "m"),
+        ("b", 0, "failed", "m/+"),
+        ("c", 0, "cancelled", "m"),
+        ("d", 0, "incomplete", "m"),
+        ("other_member", 0, "succeeded", "hidden"),
+        ("prewarm", 0, "succeeded", "hidden"),
+        ("recovered", 0, "succeeded", "hidden"),
+        ("running", 0, "running", "hidden"),
+    ] {
+        let start = at - age * DAY;
+        let cost = if id == "b" || id == "c" {
+            json!({"kind":"unavailable"})
+        } else {
+            json!({"kind":"known","source":"calculated","amount":"2","currency":"USD"})
+        };
+        host.scans.push(json!({"kind":"record","value":{
+            "id":id,"routing_group_refs":["private-data"],"routing_scope":"private-data","user_agent":"private-data",
+            "recovered":id=="recovered","request_counted":true,"usage_counted":id!="c",
+            "request_kind":if id=="prewarm" {"prewarm"} else {"normal"},"reasoning_effort":"high",
+            "data":{"client_key_ref":if id=="other_member" {id} else {"k"},"account_ref":"private-data",
+                "provider":"p","model":model,"requested_model":model,"service_tier":"priority",
+                "operation":"responses","protocol":"openai","endpoint":"responses","client_transport":"http",
+                "started_at_ms":start,"completed_at_ms":start+10,"outcome":outcome,"cost":cost,
+                "tokens":{"input_tokens":"100","cached_input_tokens":"60","cache_write_input_tokens":"10",
+                    "output_tokens":"25","reasoning_output_tokens":"5","total_tokens":"125"}
+            }
+        }}));
+    }
+
+    let today = read(&mut host, cookie, &format!("stats?range=today&{tz}")).await;
+    let s = &today["summary"];
+    assert_eq!(s["calls"], 4);
+    assert_eq!(s["cost"], 4.);
+    assert_eq!(s["succeeded"], 1);
+    assert_eq!(s["failed"], 2);
+    assert_eq!(s["cancelled"], 1);
+    assert_eq!(s["billing_pending"], 1);
+    assert_eq!(s["uncached_input"], 120);
+    assert_eq!(s["total_tokens"], 500);
+    assert_eq!(s["reasoning_tokens"], 20);
+    assert_eq!(s["cache_hit_rate"], 0.6);
+    assert_eq!(s["success_rate"], 1. / 3.);
+    assert_eq!(today["trend"]["bucket_seconds"], 3600);
+    assert_eq!(today["models"][0]["model"], "m");
+    assert_eq!(today["models"][0]["cost_share"], 1.);
+    let week = read(&mut host, cookie, &format!("stats?range=7d&{tz}")).await;
+    assert_eq!(week["summary"]["calls"], 5);
+    assert_eq!(week["trend"]["bucket_seconds"], 86400);
+    let buckets = week["trend"]["buckets"].as_array().unwrap();
+    assert_eq!(buckets.len(), 7);
+    assert_eq!(buckets[5]["calls"], 1);
+    assert_eq!(buckets[6]["calls"], 4);
+
+    let ledger = read(&mut host, cookie, &format!("ledger?{tz}")).await;
+    assert_eq!(ledger["days"].as_array().unwrap().len(), 13);
+    assert_eq!(ledger["days"][0]["calls"], 4);
+    assert_eq!(ledger["days"][1]["cost"], 2.);
+    let day = ledger["days"][0]["day"].as_str().unwrap();
+    let detail = read(&mut host, cookie, &format!("ledger?day={day}&{tz}")).await;
+    assert_eq!(detail["day"], day);
+    assert_eq!(detail["models"], today["models"]);
+    let previous = read(
+        &mut host,
+        cookie,
+        &format!("ledger?before={day}&limit=1&{tz}"),
+    )
+    .await;
+    assert_eq!(previous["days"][0], ledger["days"][1]);
+    assert_eq!(previous["next_before"], ledger["days"][1]["day"]);
+    let heat = read(&mut host, cookie, &format!("heatmap?{tz}")).await;
+    let hours = heat["hours"].as_array().unwrap();
+    let days = heat["days"].as_array().unwrap();
+    assert_eq!(hours.len(), 168);
+    assert!((85..=91).contains(&days.len()));
+    assert_eq!(hours[156], 4.);
+    assert_eq!(days.last().unwrap(), 4.);
+    assert_eq!(days.iter().map(|n| n.as_f64().unwrap()).sum::<f64>(), 8.);
+
+    let page = read(
+        &mut host,
+        cookie,
+        "records?limit=2&client_key_ref=other_member",
+    )
+    .await;
+    assert_eq!(page["scanned_days"], 7);
+    assert_eq!(page["items"][0]["id"], "d");
+    assert_eq!(page["items"][1]["outcome"], "cancelled");
+    assert_eq!(page["items"][1]["failed"], false);
+    assert_eq!(page["items"][1]["billing_pending"], false);
+    assert_eq!(page["has_more"], true);
+    assert_eq!(page["next_before_ms"], at);
+    assert_eq!(page["next_before_id"], "c");
+    let rest = read(
+        &mut host,
+        cookie,
+        &format!("records?before_ms={at}&before_id=c"),
+    )
+    .await;
+    assert_eq!(rest["items"].as_array().unwrap().len(), 4);
+    assert_eq!(rest["items"][0]["id"], "b");
+    assert_eq!(rest["items"][0]["billing_pending"], true);
+    assert_eq!(rest["items"][1]["id"], "a");
+    assert_eq!(rest["items"][2]["id"], "yesterday");
+    assert_eq!(rest["items"][3]["id"], "older");
+    assert_eq!(rest["has_more"], false);
+    assert_eq!(rest["scanned_days"], 180);
+    let failures = read(&mut host, cookie, "records?filter=failed").await;
+    assert_eq!(failures["items"].as_array().unwrap().len(), 2);
+    assert_eq!(failures["items"][0]["id"], "d");
+    assert_eq!(failures["items"][1]["id"], "b");
+    let filtered = read(&mut host, cookie, "records?model=m%2F%2B").await;
+    assert_eq!(filtered["items"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["items"][0]["id"], "b");
+    assert_eq!(filtered["items"][0]["usage"]["total_tokens"], 125);
 }
 
 #[tokio::test]
