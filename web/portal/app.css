@@ -23,6 +23,15 @@ button{cursor:pointer;color:var(--accent);white-space:nowrap;font-size:13px}
 button:hover,button:focus-visible{border-color:var(--accent)}
 button:disabled{opacity:.55}
 .actions button{flex:1;padding:8px 5px;background:var(--bg)}
+.actions button.primary{background:#2563eb;color:white}
+.rekey{
+  margin-top:12px;padding:12px;
+  border:1px dashed var(--line);border-radius:10px;
+  background:var(--bg)
+}
+.rekey label{font-size:13px}
+.rekey button[type=button]{background:var(--paper);color:var(--accent)}
+.hint{color:var(--muted);font-size:13px;line-height:1.6}
 .track{border-radius:8px;background:var(--line);overflow:hidden;height:7px;margin:7px 0}
 .track div{width:0;height:7px;background:#3b82f6;transition:width .35s ease}
 form{margin-top:22px}
