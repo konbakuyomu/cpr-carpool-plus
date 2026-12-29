@@ -49,6 +49,8 @@ pub fn registration() -> ManagementRegistration {
         resources: [
             "index.html",
             "app.css",
+            "kp-receipt-400.woff2",
+            "kp-receipt-700.woff2",
             "core.js",
             "members.js",
             "pools.js",

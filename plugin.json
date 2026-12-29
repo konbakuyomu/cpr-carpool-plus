@@ -4,7 +4,7 @@
   "name": "carpool-plus",
   "displayName": "拼车策略与账本",
   "description": "拼车成员、线路和账号池策略",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "license": "Apache-2.0",
   "engines": { "codex-proxy-rs": ">=3.70.0, <4.0.0" },
   "main": "bin/cpr-carpool-plus",
@@ -39,6 +39,8 @@
   "resources": {
     "web/admin/index.html": "text/html",
     "web/admin/app.css": "text/css",
+    "web/admin/kp-receipt-400.woff2": "font/woff2",
+    "web/admin/kp-receipt-700.woff2": "font/woff2",
     "web/admin/core.js": "text/javascript",
     "web/admin/members.js": "text/javascript",
     "web/admin/pools.js": "text/javascript",
