@@ -28,7 +28,7 @@ pub fn registration() -> ManagementRegistration {
             }
             routes.push(ManagementRoute {
                 method: method.into(),
-                path: format!("/api/{name}"),
+                path: format!("api/{name}"),
                 request_content_types: if method == "POST" {
                     vec![JSON.into()]
                 } else {
@@ -269,7 +269,7 @@ async fn read(host: &HostClient, route: &str, now: i64) -> Result<Value, PluginF
 pub async fn handle(
     call: TypedCall<ManagementRequest>,
 ) -> Result<TypedReply<ManagementResponse>, PluginFault> {
-    let route = call.request.path.trim_start_matches("/api/");
+    let route = call.request.path.trim_start_matches("api/");
     let now = super::now_ms();
     let result = if call.request.method == "GET" {
         read(&call.host, route, now).await

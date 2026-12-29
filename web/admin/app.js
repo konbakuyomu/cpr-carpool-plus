@@ -19,7 +19,7 @@ function button(parent,title,action,cls) {
   return b
 }
 async function api(name,edit) {
-  const req = {method:edit?'POST':'GET',path:'/api/'+name}
+  const req = {method:edit?'POST':'GET',path:'api/'+name}
   if (edit) {
     req.contentType='application/json'
     req.body=new TextEncoder().encode(JSON.stringify(edit)).buffer

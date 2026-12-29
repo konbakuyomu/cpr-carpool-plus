@@ -727,7 +727,7 @@ async fn management_registration_and_version_conflict() {
     let registration: Value = serde_json::from_slice(&host.response).unwrap();
     assert_eq!(registration["pages"][0]["entry"], "web/admin/index.html");
     assert_eq!(registration["routes"].as_array().unwrap().len(), 12);
-    let edit = json!({"request":{"method":"POST","path":"/api/lines","query":"","content_type":"application/json"},
+    let edit = json!({"request":{"method":"POST","path":"api/lines","query":"","content_type":"application/json"},
         "edit":{"id":"registry","version":1,"value":lines()}});
     assert_eq!(
         host.call(Stage::Management, edit.clone(), &[]).await["status"],
