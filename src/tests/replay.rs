@@ -92,7 +92,7 @@ async fn backup_continues_and_busy_primary_waits() {
     assert_eq!(decide(&store, &cache, &req).await, backup);
     assert_eq!(
         store
-            .get::<serde_json::Value>("sessions", "s")
+            .get::<serde_json::Value>("sessions", "k.p.s")
             .await
             .unwrap()
             .unwrap(),
@@ -122,6 +122,132 @@ async fn backup_continues_and_busy_primary_waits() {
         decide(&store, &cache, &req).await,
         excluding(&["two", "three", "other"])
     );
+}
+
+#[tokio::test]
+async fn session_binding_is_scoped_by_member_and_provider() {
+    let store = policies().await;
+    let cache = DecisionCache::default();
+    let mut request = schedule_request();
+    cache.insert("r".into(), context());
+    assert_eq!(
+        decide(&store, &cache, &request).await,
+        excluding(&["one", "three", "other"])
+    );
+
+    store
+        .save("members", "second", &super::member(), None)
+        .await
+        .unwrap();
+    request.request_id = "second".into();
+    request.candidates[0].quota_remaining_rank = Some(10);
+    cache.insert(
+        "second".into(),
+        RequestDecisionContext {
+            client_key_id: "second".into(),
+            ..context()
+        },
+    );
+    assert_eq!(
+        decide(&store, &cache, &request).await,
+        excluding(&["two", "three", "other"])
+    );
+
+    let mut pool = super::pool("three");
+    pool["provider_id"] = json!("q");
+    store.save("pools", "c", &pool, Some(1)).await.unwrap();
+    let mut member = super::member();
+    member["provider_policies"]["q"] =
+        json!({"primary_pool_id":"c","is_owner":false,"share_percent":50,"backup_pools":[]});
+    store.save("members", "k", &member, Some(1)).await.unwrap();
+    let mut matrix = prices();
+    let mut price = matrix["rows"][0].clone();
+    price["provider_id"] = json!("q");
+    matrix["rows"].as_array_mut().unwrap().push(price);
+    store
+        .save("pricing", "matrix", &matrix, Some(1))
+        .await
+        .unwrap();
+    request.provider = "q".into();
+    request.request_id = "other".into();
+    cache.insert("other".into(), context());
+    assert_eq!(
+        decide(&store, &cache, &request).await,
+        excluding(&["one", "two", "other"])
+    );
+    for (key, pool) in [("k.p.s", "b"), ("second.p.s", "a"), ("k.q.s", "c")] {
+        let binding = store
+            .get::<serde_json::Value>("sessions", key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(binding["pool_id"], pool);
+    }
+}
+
+#[tokio::test]
+async fn invalid_fast_policies_fail_closed_and_cannot_be_saved() {
+    let store = policies().await;
+    for allowed in [false, true] {
+        for mode in ["disabled", "default", "enabled", "timed"] {
+            for until_ms in [None, Some(10)] {
+                let mut value = super::member();
+                value["fast_policy"] = json!({"allowed":allowed,"mode":mode,"until_ms":until_ms});
+                let fast: FastPolicy =
+                    serde_json::from_value(value["fast_policy"].clone()).unwrap();
+                if matches!(
+                    (allowed, mode, until_ms),
+                    (false, "disabled", None)
+                        | (true, "default" | "enabled", None)
+                        | (true, "timed", Some(_))
+                ) {
+                    assert_eq!(fast.validate(), Ok(()));
+                    continue;
+                }
+                assert!(fast.validate().is_err());
+                assert_eq!(fast.effective(1), "disabled");
+                let edit = Edit {
+                    id: "k".into(),
+                    version: 1,
+                    value,
+                };
+                assert_eq!(
+                    management::write(&store, "members", edit, 1)
+                        .await
+                        .unwrap_err()
+                        .code,
+                    ErrorCode::InvalidInput
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn member_write_requires_matching_primary_pool() {
+    let store = policies().await;
+    let mut foreign = super::pool("other");
+    foreign["provider_id"] = json!("q");
+    store
+        .save("pools", "foreign", &foreign, None)
+        .await
+        .unwrap();
+    for id in ["missing", "foreign"] {
+        let mut value = super::member();
+        value["provider_policies"]["p"]["primary_pool_id"] = json!(id);
+        let edit = Edit {
+            id: "k".into(),
+            version: 1,
+            value,
+        };
+        assert_eq!(
+            management::write(&store, "members", edit, 1)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+    }
 }
 
 #[tokio::test]

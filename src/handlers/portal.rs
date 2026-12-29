@@ -5,7 +5,10 @@ use crate::{
 };
 use gateway_plugin_sdk::{
     ErrorCode,
-    call::{data::VerifyClientRequest, middleware::MiddlewareHeader},
+    call::{
+        data::{ClientKeyFactsQuery, VerifyClientRequest},
+        middleware::MiddlewareHeader,
+    },
     client::{HostClient, HttpBody, HttpResponse},
 };
 use hmac::{Hmac, Mac};
@@ -194,7 +197,6 @@ async fn receipt(
             }
             let backup = pool_id != &policy.primary_pool_id;
             let mut row = management::balance_fields(&balance, policy, backup, now);
-            row["pool_id"] = json!(pool_id);
             row["pool_name"] = json!(management::pool_name(
                 &pool,
                 facts.as_deref().unwrap_or_default()
@@ -304,7 +306,19 @@ pub async fn handle(
         .map_err(|_| 401u16)?
         .client_key_id
     } else {
-        verify(get("cookie")?, key, now / 1000).ok_or(401u16)?
+        let id = verify(get("cookie")?, key, now / 1000).ok_or(401u16)?;
+        match host
+            .key_facts(ClientKeyFactsQuery {
+                client_key_id: id.clone(),
+            })
+            .await
+        {
+            // 宿主 map_admin_error 将 NotFound 映射为 Rejected。
+            Err(e) if e.code == ErrorCode::Rejected => return Err(401),
+            Err(_) => return Err(503),
+            Ok(facts) if !facts.enabled => return Err(401),
+            Ok(_) => id,
+        }
     };
     let mut member = host
         .get::<MemberPolicy>("members", &id)
@@ -317,7 +331,10 @@ pub async fn handle(
     }
     if path == "/carpool-usage/api/fast" {
         let fast = &mut member.fast_policy;
-        if !fast.allowed || matches!(fast.mode, FastMode::Enabled) {
+        if fast.validate().is_err()
+            || !fast.allowed
+            || matches!(fast.mode, FastMode::Disabled | FastMode::Enabled)
+        {
             return Err(403);
         }
         let minutes: Option<i64> = match query {

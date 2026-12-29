@@ -54,12 +54,12 @@ function render(data) {
   const fast = data.fast_policy
   const label = row('Fast 加速', '')
   const ticks = [() => {
-    if (!fast.allowed) label.textContent = '未开通'
+    if (fast.effective === 'disabled' || !fast.allowed || fast.mode === 'disabled') label.textContent = '未开通'
     else if (fast.mode === 'enabled') label.textContent = '管理员已持续开启'
     else if (fast.mode === 'timed' && fast.until_ms > Date.now()) label.textContent = '剩余 ' + left(fast.until_ms)
     else label.textContent = fast.effective === 'disabled' ? '禁用' : '标准 · 跟随客户端'
   }]
-  if (fast.allowed && fast.mode !== 'enabled') {
+  if (fast.allowed && fast.mode !== 'disabled' && fast.mode !== 'enabled' && (fast.mode !== 'timed' || fast.until_ms != null)) {
     const actions = text('div', '', page, 'actions')
     for (const [title, minutes] of [['30分钟',30],['1小时',60],['2小时',120],['恢复标准',0]]) {
       const query = minutes ? 'mode=timed&minutes=' + minutes : 'mode=default'

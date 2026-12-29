@@ -1,4 +1,4 @@
-const fastModes = {disabled:'禁用', default:'跟随客户端', enabled:'持续开启', timed:'定时'}
+const fastModes = {disabled:'禁用', default:'跟随客户端', enabled:'持续开启', timed:'定时开启'}
 
 function relaxFields(parent, policy, primary) {
   const line = row(parent)
@@ -82,14 +82,19 @@ function memberFields(form, id, m) {
   const fast = el(form, 'fieldset')
   el(fast, 'legend', 'Fast')
   const line = row(fast)
-  const allowed = field(line, '允许 Fast', m.fast_policy?.allowed, 'checkbox')
-  const mode = field(line, '模式', m.fast_policy?.mode ?? 'default', entries(fastModes))
-  const until = field(line, '截止', local(m.fast_policy?.until_ms), 'datetime-local')
-  mode.onchange = () => { until.required = mode.value === 'timed' }
+  const fastPolicy = m.fast_policy
+  const initial = fastPolicy?.allowed && fastPolicy.mode !== 'disabled' &&
+    (fastPolicy.mode !== 'timed' || fastPolicy.until_ms != null) ? fastPolicy.mode : 'disabled'
+  const mode = field(line, 'Fast 策略', initial, entries(fastModes))
+  const until = field(line, '截止', local(fastPolicy?.until_ms), 'datetime-local')
+  mode.onchange = () => {
+    until.required = mode.value === 'timed'
+    until.disabled = !until.required
+    if (until.disabled) until.value = ''
+  }
   mode.onchange()
   const quick = row(fast)
   for (const n of [1,2,6,24]) btn(quick, '+' + n + 'h', () => {
-    allowed.checked = true
     mode.value = 'timed'
     mode.onchange()
     until.value = local(Date.now() + n * hour)
@@ -115,7 +120,7 @@ function memberFields(form, id, m) {
     return save('members', id, {
       ...m, enabled: enabled.checked, display_name: name.value.trim(), provider_policies, line_grants,
       budget_subject: subject.value.trim() || null,
-      fast_policy: {allowed: allowed.checked, mode: mode.value, until_ms: mode.value === 'timed' ? timestamp(until) : null}
+      fast_policy: {allowed: mode.value !== 'disabled', mode: mode.value, until_ms: mode.value === 'timed' ? timestamp(until) : null}
     })
   }
 }
@@ -221,9 +226,10 @@ function membersView() {
       }
       const access = row(el(tr, 'td'))
       const f = m.fast_policy
-      const active = f.allowed && (f.mode === 'enabled' || f.mode === 'timed' && f.until_ms > Date.now())
+      const disabled = !f.allowed || f.mode === 'disabled' || (f.mode === 'timed' && f.until_ms == null)
+      const active = !disabled && (f.mode === 'enabled' || f.mode === 'timed' && f.until_ms > Date.now())
       const mode = f.mode === 'timed' ? (active ? left(f.until_ms) : '跟随客户端') : fastModes[f.mode]
-      pill(access, 'Fast · ' + (f.allowed ? mode : '未开通'), active ? 'warn' : '')
+      pill(access, 'Fast · ' + (disabled ? '未开通' : mode), active ? 'warn' : '')
       for (const [line, grant] of entries(m.line_grants)) {
         if (grant.enabled && data.lines.lines[line]) grantButton(access, id, line, true)
       }

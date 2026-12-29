@@ -128,10 +128,16 @@ pub async fn write(
         if !deleted {
             return Err(PluginFault::new(ErrorCode::Conflict, "member not deleted"));
         }
-        let (index, version) = store.read::<Index>("ledgers", "index").await?;
-        let mut index = index.unwrap_or_default();
-        index.members.remove(id);
-        store.save("ledgers", "index", &index, version).await?;
+        for retry in 0..=3 {
+            let (index, version) = store.read::<Index>("ledgers", "index").await?;
+            let mut index = index.unwrap_or_default();
+            index.members.remove(id);
+            match store.save("ledgers", "index", &index, version).await {
+                Ok(_) => break,
+                Err(e) if e.code == ErrorCode::Conflict && retry < 3 => continue,
+                Err(e) => return Err(e),
+            }
+        }
         append_audit(
             store,
             now,
@@ -160,7 +166,26 @@ pub async fn write(
     }
     v["version"] = json!(edit.version + 1);
     let value = match ns {
-        "members" => typed::<MemberPolicy>(v)?,
+        "members" => {
+            let member: MemberPolicy = serde_json::from_value(v).map_err(invalid)?;
+            member
+                .fast_policy
+                .validate()
+                .map_err(|msg| PluginFault::new(ErrorCode::InvalidInput, msg))?;
+            for (provider, policy) in &member.provider_policies {
+                if store
+                    .get::<Pool>("pools", &policy.primary_pool_id)
+                    .await?
+                    .is_none_or(|pool| pool.provider_id != *provider)
+                {
+                    return Err(PluginFault::new(
+                        ErrorCode::InvalidInput,
+                        "主池不存在或提供方不匹配",
+                    ));
+                }
+            }
+            json!(member)
+        }
         "pools" => typed::<Pool>(v)?,
         "lines" => typed::<EdgeLineRegistry>(v)?,
         _ => {
@@ -318,10 +343,13 @@ pub(super) fn balance_fields(
         policy.share_percent
     };
     let amount = balance.capacity_usd * share / 100.;
-    let percent = balance
-        .remaining_usd
-        .filter(|_| amount > 0.)
-        .map(|v| (v / amount * 100.).clamp(0., 100.));
+    let percent = balance.remaining_usd.map(|v| {
+        if amount > 0. {
+            (v / amount * 100.).clamp(0., 100.)
+        } else {
+            0.
+        }
+    });
     json!({
         "capacity_usd":balance.capacity_usd, "remaining_usd":balance.remaining_usd,
         "remaining_percent":percent, "share_percent":policy.share_percent,
@@ -350,10 +378,6 @@ async fn overview(host: &HostClient, index: &Index, now: i64) -> Result<Value, P
     let live_keys: BTreeMap<_, _> = all_keys
         .iter()
         .map(|k| (k["id"].as_str().unwrap(), k))
-        .collect();
-    let unmanaged: Vec<_> = all_keys
-        .iter()
-        .filter(|k| !index.members.contains(k["id"].as_str().unwrap()))
         .collect();
     let mut ledgers = json!({});
     let mut pools = BTreeMap::new();
@@ -459,6 +483,10 @@ async fn overview(host: &HostClient, index: &Index, now: i64) -> Result<Value, P
             "host_enabled":live.map(|k|&k["enabled"]),"host_groups":live.map(|k|&k["groups"])
         });
     }
+    let unmanaged: Vec<_> = all_keys
+        .iter()
+        .filter(|k| balances.get(k["id"].as_str().unwrap()).is_none())
+        .collect();
     let matrix = host
         .get::<Matrix>("pricing", "matrix")
         .await?

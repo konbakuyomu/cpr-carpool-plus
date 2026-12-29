@@ -49,7 +49,7 @@ fn member() -> Value {
         "enabled":true, "display_name":"test", "version":1, "billing_pending":[],
         "provider_policies":{"p":{"primary_pool_id":"a", "share_percent":50, "is_owner":false,
             "backup_pools":[{"pool_id":"b"},{"pool_id":"c"}]}},
-        "fast_policy":{"allowed":false,"mode":"enabled"},
+        "fast_policy":{"allowed":false,"mode":"disabled"},
         "line_grants":{"route":{"enabled":true}}
     })
 }
@@ -198,7 +198,7 @@ async fn default_only_model_respects_effective_fast_mode() {
         (FastMode::Enabled, false),
     ] {
         let fast = FastPolicy {
-            allowed: true,
+            allowed: !matches!(mode, FastMode::Disabled),
             mode,
             until_ms: None,
         };
@@ -349,12 +349,15 @@ fn fast_and_line_expire_at_deadline() {
     let fast = &mut policy.fast_policy;
     assert_eq!(fast.effective(1), "disabled");
     fast.allowed = true;
+    fast.mode = FastMode::Enabled;
     assert_eq!(fast.effective(1), "enabled");
     fast.mode = FastMode::Timed;
     fast.until_ms = Some(10);
     assert_eq!(fast.effective(9), "enabled");
     assert_eq!(fast.effective(10), "default");
+    fast.allowed = false;
     fast.mode = FastMode::Disabled;
+    fast.until_ms = None;
     assert_eq!(fast.effective(1), "disabled");
     policy.line_grants.get_mut("route").unwrap().expires_at_ms = Some(10);
     assert!(registry.permits(&policy, "route", 9));

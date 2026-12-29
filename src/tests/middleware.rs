@@ -41,6 +41,7 @@ struct Host {
     keys: Vec<Value>,
     accounts: Vec<Value>,
     fail_second_page: bool,
+    index_conflicts: u8,
     lines: Value,
     offline: bool,
     verified: usize,
@@ -107,6 +108,7 @@ impl Host {
                 json!({"account_id":"two","name":"乙","provider_id":"p","group_ids":["b","d"],"enabled":true,"updated_at_ms":1}),
             ],
             fail_second_page: false,
+            index_conflicts: 0,
             lines: lines(),
             offline: false,
             verified: 0,
@@ -236,6 +238,25 @@ impl Host {
                                 params["namespace"].as_str().unwrap().to_string(),
                                 params["key"].as_str().unwrap().to_string(),
                             );
+                            if k.0 == "ledgers" && k.1 == "index" && self.index_conflicts > 0 {
+                                let (_, version) = self.records.get_mut(&k).unwrap();
+                                assert_eq!(params["expected_version"], *version);
+                                *version += 1;
+                                self.index_conflicts -= 1;
+                                write_frame(
+                                    &mut self.io,
+                                    &Frame::control(Message::Error {
+                                        id,
+                                        error: PluginFault::new(
+                                            ErrorCode::Conflict,
+                                            "index changed",
+                                        ),
+                                    }),
+                                )
+                                .await
+                                .unwrap();
+                                continue;
+                            }
                             let ver = params["expected_version"].as_u64().unwrap_or(0) + 1;
                             self.records.insert(k, (params["value"].clone(), ver));
                             json!({"version":ver})
@@ -291,11 +312,23 @@ impl Host {
                                     json!({"schema_version":1,"accounts":self.accounts})
                                 }
                             } else if method.ends_with("keys.get") {
-                                let key = self
-                                    .keys
-                                    .iter()
-                                    .find(|k| k["id"] == query["client_key_id"])
+                                let Some(key) =
+                                    self.keys.iter().find(|k| k["id"] == query["client_key_id"])
+                                else {
+                                    write_frame(
+                                        &mut self.io,
+                                        &Frame::control(Message::Error {
+                                            id,
+                                            error: PluginFault::new(
+                                                ErrorCode::Rejected,
+                                                "key not found",
+                                            ),
+                                        }),
+                                    )
+                                    .await
                                     .unwrap();
+                                    continue;
+                                };
                                 json!({"schema_version":1,"client_key_id":key["id"],"enabled":key["enabled"],"group_ids":["a"]})
                             } else if method.ends_with("details") && query["account_id"] != "one" {
                                 Value::Null
@@ -691,6 +724,9 @@ async fn portal_session_csrf_and_rate() {
     assert_eq!(body["providers"]["p"][0]["remaining_usd"], 50.);
     assert_eq!(body["display_name"], "test");
     assert_eq!(body["providers"]["p"][0]["pool_name"], "甲");
+    for pool in body["providers"]["p"].as_array().unwrap() {
+        assert!(pool.get("pool_id").is_none());
+    }
     assert_eq!(body["providers"]["p"][0]["remaining_percent"], 100.);
     assert_eq!(
         body["providers"]["p"][0]["reset_at_ms"],
@@ -703,10 +739,15 @@ async fn portal_session_csrf_and_rate() {
     );
     assert_eq!(
         body["fast_policy"],
-        json!({"allowed":false,"mode":"enabled","effective":"disabled","until_ms":null})
+        json!({"allowed":false,"mode":"disabled","effective":"disabled","until_ms":null})
     );
     assert!(!body.to_string().contains("client_key_id"));
-    me["request"]["headers"] = json!([h("cookie", &format!("{value}a"))]);
+    let mut invalid = me.clone();
+    invalid["request"]["headers"] = json!([h("cookie", &format!("{value}a"))]);
+    assert_eq!(host.call(Stage::Http, invalid, &[]).await["status"], 401);
+    host.keys[0]["enabled"] = json!(false);
+    assert_eq!(host.call(Stage::Http, me.clone(), &[]).await["status"], 401);
+    host.keys.remove(0);
     assert_eq!(host.call(Stage::Http, me, &[]).await["status"], 401);
     let logout = "/carpool-usage/api/logout";
     for (origin, site, status) in [
@@ -885,7 +926,9 @@ async fn portal_fast_permissions_timer_and_audit() {
     }
     for (enabled, allowed, mode) in [
         (false, true, "default"),
-        (true, false, "default"),
+        (true, false, "disabled"),
+        (true, true, "disabled"),
+        (true, true, "timed"),
         (true, true, "enabled"),
     ] {
         host.member["enabled"] = json!(enabled);
@@ -895,7 +938,7 @@ async fn portal_fast_permissions_timer_and_audit() {
             403
         );
     }
-    host.member["fast_policy"]["mode"] = json!("default");
+    host.member["fast_policy"] = json!({"allowed":true,"mode":"default"});
     let bad = http("/carpool-usage/api/fast?mode=timed&minutes=10", &headers);
     assert_eq!(host.call(Stage::Http, bad, &[]).await["status"], 400);
     assert!(host.records.is_empty());
@@ -1022,6 +1065,7 @@ async fn member_delete_checks_version_and_preserves_audit_names() {
     );
     assert_eq!(host.records[&key].1, 7);
     assert_eq!(host.records[&index].1, 3);
+    host.index_conflicts = 3;
     edit["edit"]["version"] = json!(1);
     assert_eq!(
         host.call(Stage::Management, edit.clone(), &[]).await["status"],
@@ -1030,6 +1074,7 @@ async fn member_delete_checks_version_and_preserves_audit_names() {
     let result: Value = serde_json::from_slice(&host.response).unwrap();
     assert_eq!(result, json!({"deleted":true,"id":"old"}));
     assert!(!host.records.contains_key(&key));
+    assert_eq!(host.records[&index].1, 7);
     assert_eq!(
         host.records[&index].0,
         json!({"members":["k"],"pools":["a"]})
@@ -1055,6 +1100,7 @@ async fn management_overview() {
         .push(json!({"id":"off","name":"停用","enabled":true}));
     let mut disabled = member();
     disabled["enabled"] = json!(false);
+    disabled["provider_policies"]["p"]["share_percent"] = json!(0.);
     host.records
         .insert(("members".into(), "off".into()), (disabled, 1));
     host.records
@@ -1062,7 +1108,7 @@ async fn management_overview() {
     host.records.insert(
         ("ledgers".into(), "index".into()),
         (
-            json!({"pools":["a","b"],"members":["k","removed","off"]}),
+            json!({"pools":["a","b"],"members":["k","removed","off","new"]}),
             1,
         ),
     );
@@ -1085,6 +1131,9 @@ async fn management_overview() {
     assert_eq!(members["k"]["host_enabled"], true);
     assert_eq!(members["k"]["host_groups"], json!(["a"]));
     assert_eq!(members["off"]["host_exists"], true);
+    assert_eq!(members["off"]["providers"]["p"]["remaining_usd"], 0.);
+    assert_eq!(members["off"]["providers"]["p"]["remaining_percent"], 0.);
+    assert!(members.get("new").is_none());
     assert_eq!(members["removed"]["host_exists"], false);
     let balance = &members["k"]["providers"]["p"];
     assert_eq!(balance["remaining_percent"], 100.);

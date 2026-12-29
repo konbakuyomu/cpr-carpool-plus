@@ -103,8 +103,24 @@ pub enum FastMode {
 }
 
 impl FastPolicy {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !self.allowed && !matches!(self.mode, FastMode::Disabled) {
+            return Err("fast_policy: allowed=false requires mode=disabled");
+        }
+        if self.allowed && matches!(self.mode, FastMode::Disabled) {
+            return Err("fast_policy: mode=disabled requires allowed=false");
+        }
+        if matches!(self.mode, FastMode::Timed) && self.until_ms.is_none() {
+            return Err("fast_policy: mode=timed requires until_ms");
+        }
+        if !matches!(self.mode, FastMode::Timed) && self.until_ms.is_some() {
+            return Err("fast_policy: until_ms is only valid for mode=timed");
+        }
+        Ok(())
+    }
+
     pub fn effective(&self, now: i64) -> &'static str {
-        if !self.allowed {
+        if self.validate().is_err() {
             return "disabled";
         }
         match self.mode {

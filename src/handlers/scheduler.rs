@@ -118,8 +118,9 @@ pub async fn schedule(
     let candidates = &request.candidates;
     let mut old = ctx.has_turn_state || candidates.iter().any(bound);
     let mut history = None;
-    if let Some(session) = &ctx.session_id {
-        history = store.get::<Binding>("sessions", session).await?;
+    let session_key = if let Some(session) = &ctx.session_id {
+        let session_key = format!("{}.{}.{}", ctx.client_key_id, request.provider, session);
+        history = store.get::<Binding>("sessions", &session_key).await?;
         let affinity = store.affinity(&request.provider, session).await?;
         if let Some(binding) = &history {
             let target = if binding.is_backup {
@@ -146,7 +147,10 @@ pub async fn schedule(
                 .iter()
                 .any(|(_, p)| p.account_epochs.contains_key(&id))
         });
-    }
+        Some(session_key)
+    } else {
+        None
+    };
     let eligible = |pool: &Pool, c: &Candidate| {
         pool.account_epochs.contains_key(&c.account_id) && c.quota_remaining_rank != Some(0)
     };
@@ -184,7 +188,7 @@ pub async fn schedule(
                 Err(e) => return Err(e),
             }
         }
-        if let Some(session) = &ctx.session_id
+        if let Some(session) = &session_key
             && history.is_none()
             && !bind(
                 store,
