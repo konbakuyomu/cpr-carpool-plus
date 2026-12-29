@@ -3,7 +3,7 @@ use super::{
     cycle::{Sample, capacity, cycles},
     recent, release, replay,
 };
-use crate::domain::{Config, MeteringMode, PolicyStore, Pool, metadata};
+use crate::domain::{Config, MeteringMode, PolicyStore, Pool};
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
     call::{
@@ -11,7 +11,7 @@ use gateway_plugin_sdk::{
         host::{AUTH_LIST, AuthListRequest, AuthListResult},
         services::usage::*,
     },
-    client::HostClient,
+    client::{HostClient, SessionError},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -170,16 +170,18 @@ pub async fn run(host: &HostClient, config: &Config, now: i64) -> Result<(), Plu
     if !index.pools.is_empty() {
         let mut cursor = None;
         loop {
-            let page: AuthListResult = metadata(
-                host,
-                AUTH_LIST,
-                AuthListRequest {
-                    provider_id: None,
-                    cursor,
-                    limit: 100,
-                },
-            )
-            .await?;
+            let payload = serde_json::to_vec(&AuthListRequest {
+                provider_id: None,
+                cursor,
+                limit: 100,
+            })
+            .map_err(|e| PluginFault::new(ErrorCode::InvalidInput, e.to_string()))?;
+            let reply = host
+                .call(AUTH_LIST, json!({}), payload)
+                .await
+                .map_err(SessionError::into_plugin_fault)?;
+            let page: AuthListResult = serde_json::from_slice(&reply.payload)
+                .map_err(|e| PluginFault::new(ErrorCode::InvalidInput, e.to_string()))?;
             for a in page.accounts {
                 let identity = a.upstream_user_id.or(a.email).or(a.upstream_account_id);
                 identities.insert(a.account_id, (identity, a.plan_type));

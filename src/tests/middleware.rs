@@ -217,9 +217,24 @@ impl Host {
                             json!({"version":ver})
                         }
                         "host.auth.list" => {
-                            json!({"accounts":[{"account_id":"one","provider_id":"p","name":"test","upstream_user_id":self.identity,
+                            assert_eq!(params, json!({}));
+                            let _query: Value = serde_json::from_slice(&frame.payload).unwrap();
+                            let data = json!({"accounts":[{"account_id":"one","provider_id":"p","name":"test","upstream_user_id":self.identity,
                             "credential_revision":1,"plan_type":"pro","authentication_kind":"oauth","enabled":true,
-                            "credential_state":"valid","has_refresh_token":true}]})
+                            "credential_state":"valid","has_refresh_token":true}]});
+                            write_frame(
+                                &mut self.io,
+                                &Frame {
+                                    message: Message::Result {
+                                        id,
+                                        result: json!({}),
+                                    },
+                                    payload: serde_json::to_vec(&data).unwrap(),
+                                },
+                            )
+                            .await
+                            .unwrap();
+                            continue;
                         }
                         "host.data.quota.details" | "host.data.quota.history" => {
                             let reset = self.at + crate::ledger::WEEK;
