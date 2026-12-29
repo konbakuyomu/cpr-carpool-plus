@@ -29,12 +29,14 @@ function withKey(action, label) {
   const form = text('form', '', page, 'rekey')
   const fieldLabel = text('label', '为安全起见，请重新输入一次访问密钥以生成配置（仅在当前页面内存使用，不写入存储）', form)
   const input = document.createElement('input')
+  input.className = 'input'
   input.type = 'password'
   input.autocomplete = 'off'
   input.required = true
   fieldLabel.append(input)
-  text('button', '确认并继续', form)
-  const cancel = text('button', '取消', form)
+  const actions = text('div', '', form, 'rekey-actions')
+  text('button', '确认并继续', actions, 'btn primary')
+  const cancel = text('button', '取消', actions, 'btn small')
   cancel.type = 'button'
   cancel.onclick = () => form.remove()
   form.onsubmit = e => login(e, action, label)
@@ -108,15 +110,26 @@ function text(tag, value, parent = page, cls) {
   parent.append(node)
   return node
 }
-function row(title, value) {
-  const line = text('div', '', page, 'row')
-  text('span', title, line)
-  return text('strong', value, line)
+function setLive(state, msg) {
+  el('live').dataset.state = state
+  statusLine.textContent = msg
 }
-function meter(percent) {
-  const track = text('div', '', page, 'track')
-  const fill = text('div', '', track)
-  requestAnimationFrame(() => { fill.style.width = percent + '%' })
+function quota(parent, title, percent, remaining, used) {
+  const level = percent === 0 ? 'over' : percent > 0 && percent <= 20 ? 'warn' : ''
+  const win = text('div', '', parent, level ? 'win win-' + level : 'win')
+  const top = text('div', '', win, 'win-top')
+  text('span', title, top, 'win-title')
+  if (level) text('span', level === 'over' ? '已用尽' : '余量偏低', top, 'win-state')
+  const figs = text('div', '', win, 'win-figs')
+  if (used != null) text('span', '已用 ' + usd(used), figs, 'win-used num')
+  else if (percent != null) text('span', Number(percent.toFixed(1)) + '%', figs, 'win-used num')
+  text('span', '剩余 ' + usd(remaining), figs, 'win-left num')
+  if (percent != null) {
+    const track = text('div', '', win, level ? 'meter is-' + level : 'meter')
+    const fill = text('span', '', track)
+    requestAnimationFrame(() => { fill.style.setProperty('--p', percent + '%') })
+  }
+  return win
 }
 function left(ms) {
   const mins = Math.ceil((ms - Date.now()) / 60000)
@@ -126,26 +139,30 @@ function left(ms) {
   return mins + '分钟'
 }
 function importConfig(url) {
-  if (wechat) statusLine.textContent = '微信内置浏览器无法拉起 CC Switch，请使用电脑系统浏览器或复制配置。'
-  else if (url.length > 2000) statusLine.textContent = '导入链接较长，可能无法拉起 CC Switch，请尝试复制配置。'
-  else statusLine.textContent = '正在拉起 CC Switch…若 2 秒内未弹窗，说明本机未注册 ccswitch:// 协议（Windows 请用官方 .msi 安装版，免安装/Scoop 版请改点「复制配置」）。'
+  if (wechat) setLive('warn', '微信内置浏览器无法拉起 CC Switch，请使用电脑系统浏览器或复制配置。')
+  else if (url.length > 2000) setLive('warn', '导入链接较长，可能无法拉起 CC Switch，请尝试复制配置。')
+  else setLive('info', '正在拉起 CC Switch…若 2 秒内未弹窗，说明本机未注册 ccswitch:// 协议（Windows 请用官方 .msi 安装版，免安装/Scoop 版请改点「复制配置」）。')
   window.location.href = url
 }
 async function copyConfig(toml) {
   try {
     await navigator.clipboard.writeText(toml)
-    statusLine.textContent = '已复制'
-  } catch (err) { statusLine.textContent = err.message }
+    setLive('ok', '已复制')
+  } catch (err) { setLive('bad', err.message) }
 }
-function address(name, url, expiry, hasOpenAi, hasXai, ticks) {
-  row(name, expiry == null ? '长期有效' : new Date(expiry).toLocaleString() + ' 到期')
+function address(list, name, url, expiry, hasOpenAi, hasXai, ticks, primary = false) {
+  const item = text('div', '', list, primary ? 'el-item is-primary' : 'el-item')
+  const top = text('div', '', item, 'el-top')
+  text('span', name, top, 'el-name')
+  const state = text('span', '', top, 'el-state')
+  text('div', expiry == null ? '长期有效' : new Date(expiry).toLocaleString() + ' 到期', item, 'el-meta num')
   if (!url) {
-    text('small', '暂未配置地址')
+    text('div', '暂未配置地址', item, 'el-meta')
     return
   }
-  const line = text('div', '', page, 'row')
-  text('span', url, line)
-  const copy = text('button', '复制', line)
+  const line = text('div', '', item, 'el-url-row')
+  text('span', url, line, 'el-url')
+  const copy = text('button', '复制', line, 'btn small')
   copy.onclick = async () => {
     try {
       await navigator.clipboard.writeText(url)
@@ -154,21 +171,30 @@ function address(name, url, expiry, hasOpenAi, hasXai, ticks) {
     setTimeout(() => { copy.textContent = '复制' }, 1600)
   }
   const root = normalizeRoot(url)
-  if (!root || (expiry != null && expiry <= Date.now()) || (!hasOpenAi && !hasXai)) return
-  const actions = text('div', '', page, 'actions')
-  if (expiry != null) ticks.push(() => { actions.hidden = expiry <= Date.now() })
+  if (!root) return
+  let actions
+  ticks.push(() => {
+    const expired = expiry != null && expiry <= Date.now()
+    state.textContent = expired ? '已过期' : '有效'
+    state.className = expired ? 'el-state st-expired' : 'el-state st-active'
+    actions?.classList.toggle('hidden', expired)
+  })
+  if ((expiry != null && expiry <= Date.now()) || (!hasOpenAi && !hasXai)) return
+  actions = text('div', '', item, 'el-actions')
   if (hasOpenAi) {
     const title = 'CPR · ' + name
-    text('button', '导入 Codex', actions, 'primary').onclick = () => withKey(key =>
-      importConfig(ccSwitchUrl('codex', title, root, codexModel, key, codexLinkToml(title, root, key))), '导入 Codex')
-    text('button', '复制 Codex 配置', actions).onclick = () => withKey(key =>
+    const label = hasXai ? '导入 CC Switch (Codex)' : '导入 CC Switch'
+    text('button', label, actions, 'btn small primary').onclick = () => withKey(key =>
+      importConfig(ccSwitchUrl('codex', title, root, codexModel, key, codexLinkToml(title, root, key))), label)
+    text('button', '复制 Codex 配置', actions, 'btn small').onclick = () => withKey(key =>
       copyConfig(codexFullToml(title, root, key)), '复制 Codex 配置')
   }
   if (hasXai) {
     const title = 'CPR Grok · ' + name
-    text('button', '导入 Grok', actions).onclick = () => withKey(key =>
-      importConfig(ccSwitchUrl('grokbuild', title, root, grokModel, key, grokToml(root, key))), '导入 Grok')
-    text('button', '复制 Grok 配置', actions).onclick = () => withKey(key =>
+    const label = '导入 CC Switch (Grok)'
+    text('button', label, actions, 'btn small primary').onclick = () => withKey(key =>
+      importConfig(ccSwitchUrl('grokbuild', title, root, grokModel, key, grokToml(root, key))), label)
+    text('button', '复制 Grok 配置', actions, 'btn small').onclick = () => withKey(key =>
       copyConfig(grokToml(root, key)), '复制 Grok 配置')
   }
 }
@@ -177,32 +203,24 @@ function render(data) {
   clearInterval(clock)
   page.replaceChildren()
   el('member').textContent = data.display_name
-  statusLine.textContent = '查询于 ' + new Date().toLocaleString()
-  const fast = data.fast_policy
-  const label = row('Fast 加速', '')
-  const ticks = [() => {
-    if (fast.effective === 'disabled' || !fast.allowed || fast.mode === 'disabled') label.textContent = '未开通'
-    else if (fast.mode === 'enabled') label.textContent = '管理员已持续开启'
-    else if (fast.mode === 'timed' && fast.until_ms > Date.now()) label.textContent = '剩余 ' + left(fast.until_ms)
-    else label.textContent = fast.effective === 'disabled' ? '禁用' : '标准 · 跟随客户端'
-  }]
-  if (fast.allowed && fast.mode !== 'disabled' && fast.mode !== 'enabled' && (fast.mode !== 'timed' || fast.until_ms != null)) {
-    const actions = text('div', '', page, 'actions')
-    for (const [title, minutes] of [['30分钟',30],['1小时',60],['2小时',120],['恢复标准',0]]) {
-      const query = minutes ? 'mode=timed&minutes=' + minutes : 'mode=default'
-      text('button', title, actions).onclick = () => run('fast?' + query, {method:'POST'})
-    }
+  const ticks = []
+  const hasOpenAi = (data.providers?.openai?.length ?? 0) > 0
+  const hasXai = (data.providers?.xai?.length ?? 0) > 0
+  const summary = text('div', '', page, 'access-summary')
+  const provs = text('div', '', summary, 'verdict-provs')
+  for (const [name, allowed] of [['OpenAI', hasOpenAi], ['Grok', hasXai]]) {
+    text('span', allowed ? name : name + ' · 未开通', provs, allowed ? 'verdict-prov is-ok' : 'verdict-prov is-off')
   }
   for (const [provider,pools] of Object.entries(data.providers)) {
     if (!pools.length) continue
-    text('h2', provider + ' · 拼车额度')
+    const section = text('section', '', page, 'pool')
+    const name = provider === 'openai' ? 'OpenAI' : provider === 'xai' ? 'Grok' : provider
+    text('h2', name + ' · 拼车额度', section, 'pool-head')
     for (const pool of pools) {
-      const percent = pool.remaining_percent
-      const amount = percent == null ? '' : Number(percent.toFixed(1)) + '% · '
-      row((pool.is_backup ? '备用池 · ' : '主池 · ') + pool.pool_name, amount + usd(pool.remaining_usd))
-      if (percent != null) meter(percent)
+      const title = (pool.is_backup ? '备用池 · ' : '主池 · ') + pool.pool_name
+      const win = quota(section, title, pool.remaining_percent, pool.remaining_usd)
       if (pool.reset_at_ms) {
-        const reset = text('small', '')
+        const reset = text('div', '', win, 'win-foot num')
         ticks.push(() => {
           reset.textContent = pool.reset_at_ms > Date.now() ? left(pool.reset_at_ms) + '后重置' : '已到重置时间'
         })
@@ -210,70 +228,131 @@ function render(data) {
     }
     const {outside_usd: used, outside_remaining_usd: remaining} = pools[0]
     if (remaining != null) {
-      row('池外近 7 天', '已用 ' + usd(used) + ' · 剩余 ' + usd(remaining))
-      meter(remaining > 0 ? remaining / (remaining + used) * 100 : 0)
+      quota(section, '池外近 7 天', remaining > 0 ? remaining / (remaining + used) * 100 : 0, remaining, used)
+    }
+  }
+
+  const fast = data.fast_policy
+  const speed = text('section', '', page, 'speed')
+  const row = text('div', '', speed, 'speed-row')
+  text('h2', 'Fast 加速', row)
+  const badge = text('span', '', row, 'speed-badge')
+  if (fast.effective === 'disabled' || !fast.allowed || fast.mode === 'disabled') {
+    badge.textContent = '未开通'
+    badge.classList.add('is-off')
+  } else if (fast.mode === 'enabled') {
+    badge.textContent = '管理员已持续开启'
+    badge.classList.add('is-active')
+  } else {
+    badge.textContent = '标准 · 跟随客户端'
+  }
+
+  if (fast.allowed && fast.mode !== 'disabled' && fast.mode !== 'enabled' && (fast.mode !== 'timed' || fast.until_ms != null)) {
+    const presets = text('div', '', speed, 'speed-presets')
+    for (const [title, minutes] of [['30分钟',30],['1小时',60],['2小时',120],['恢复标准',0]]) {
+      const query = minutes ? 'mode=timed&minutes=' + minutes : 'mode=default'
+      text('button', title, presets).onclick = () => run('fast?' + query, {method:'POST'})
+    }
+    if (fast.mode === 'timed' && fast.until_ms > Date.now() && fast.effective !== 'disabled') {
+      const live = text('div', '', speed, 'speed-live')
+      const top = text('div', '', live, 'speed-live-top')
+      text('span', '剩余时间', top)
+      const countdown = text('span', '', top, 'num')
+      const actions = text('div', '', live, 'speed-live-actions')
+      text('button', '恢复标准', actions, 'btn small').onclick = () => run('fast?mode=default', {method:'POST'})
+      ticks.push(() => {
+        const active = fast.until_ms > Date.now()
+        presets.classList.toggle('hidden', active)
+        live.classList.toggle('hidden', !active)
+        badge.classList.toggle('is-active', active)
+        badge.textContent = active ? '定时加速中' : '标准 · 跟随客户端'
+        if (active) countdown.textContent = left(fast.until_ms)
+      })
+    }
+    text('p', '定时加速到期后自动恢复标准。', speed, 'speed-note')
+  }
+
+  const edges = text('section', '', page, 'edge-lines')
+  const head = text('div', '', edges, 'el-head')
+  text('h2', '接口地址', head)
+  const lines = Object.values(data.lines)
+  text('span', lines.length + ' 条加速线', head, 'el-count num')
+  text('p', wechat
+    ? '当前在微信内置浏览器中，无法拉起 CC Switch，请点右上角改用电脑系统浏览器打开，或使用下方「复制配置」'
+    : '一键导入需安装新版 CC Switch（推荐 v4.x，Windows 请用 .msi 安装版，免安装/Scoop 版未注册协议请用「复制配置」）；导入确认框默认勾选立即切换。', edges, 'el-foot')
+  const list = text('div', '', edges, 'el-list')
+  if (data.free_base_url) address(list, '免费主站', data.free_base_url, null, hasOpenAi, hasXai, ticks, true)
+  for (const line of lines) address(list, line.name, line.public_base_url, line.expires_at_ms, hasOpenAi, hasXai, ticks)
+  if (!data.free_base_url && !lines.length) text('p', '暂无可用地址', list, 'el-meta')
+  if (data.new_api || data.budget_error) {
+    const budgets = text('section', '', page, 'api-budgets')
+    text('h2', 'New API 独立预算', budgets)
+    if (data.budget_error) text('p', data.budget_error, budgets, 'budget-alert')
+    else for (const b of data.new_api.rows) {
+      const figs = text('div', '', budgets, 'win-figs')
+      text('span', b.label, figs, 'win-title')
+      text('span', b.balance == null ? '暂不可用' : usd(b.balance / data.new_api.unit), figs, 'win-left num')
     }
   }
   const tick = () => ticks.forEach(update => update())
   tick()
   clock = setInterval(tick, 1000)
-  text('h2', '接口地址')
-  text('p', wechat
-    ? '当前在微信内置浏览器中，无法拉起 CC Switch，请点右上角改用电脑系统浏览器打开，或使用下方「复制配置」'
-    : '一键导入需安装新版 CC Switch（推荐 v4.x，Windows 请用 .msi 安装版，免安装/Scoop 版未注册协议请用「复制配置」）；导入确认框默认勾选立即切换。', page, 'hint')
-  const hasOpenAi = (data.providers?.openai?.length ?? 0) > 0
-  const hasXai = (data.providers?.xai?.length ?? 0) > 0
-  if (data.free_base_url) address('免费主站', data.free_base_url, null, hasOpenAi, hasXai, ticks)
-  const lines = Object.values(data.lines)
-  for (const line of lines) address(line.name, line.public_base_url, line.expires_at_ms, hasOpenAi, hasXai, ticks)
-  if (!data.free_base_url && !lines.length) text('p', '暂无可用地址')
-  if (data.new_api || data.budget_error) {
-    text('h2', 'New API 独立预算')
-    if (data.budget_error) text('p', data.budget_error)
-    else for (const b of data.new_api.rows) row(b.label, b.balance == null ? '暂不可用' : usd(b.balance / data.new_api.unit))
-  }
 }
 
+function showSlip(id) {
+  el('boot').classList.add('hidden')
+  el('loginSlip').classList.toggle('hidden', id !== 'loginSlip')
+  el('receiptSlip').classList.toggle('hidden', id !== 'receiptSlip')
+}
 async function run(action, options, onLogin) {
   if (action === 'logout') clearKey()
-  const buttons = document.querySelectorAll('button')
+  const buttons = document.querySelectorAll('button:enabled')
   buttons.forEach(b => { b.disabled = true })
-  statusLine.textContent = '查询中…'
+  el('refresh').classList.add('is-syncing')
+  setLive('info', '同步中…')
   try {
     const r = await fetch('/carpool-usage/api/' + action, options)
     if (r.status === 401) clearKey()
-    if ((action === 'logout' && r.ok) || (r.status === 401 && action !== 'login')) {
+    if ((action === 'logout' && r.ok) || r.status === 401) {
       clearInterval(clock)
       page.replaceChildren()
-      el('member').textContent = '我的用量小票'
-      statusLine.textContent = '登录后查看额度和线路有效期'
-      el('login').hidden = false
-      el('logout').hidden = true
-      return
+      el('member').textContent = ''
+      el('err').textContent = ''
+      showSlip('loginSlip')
+      if (action !== 'login') return
     }
     if (!r.ok) throw Error(({401:'认证失败',403:'当前操作未获授权',409:'策略已更新，请刷新页面',
       429:'登录次数过多，请稍后重试',503:'服务暂不可用'})[r.status] || '请求失败')
     if (action === 'login') return await onLogin()
     const data = await r.json()
-    el('login').hidden = true
-    el('logout').hidden = false
     render(data)
+    el('err').textContent = ''
+    showSlip('receiptSlip')
+    setLive('ok', '已同步 · ' + new Date().toLocaleTimeString())
     return true
-  } catch (err) { statusLine.textContent = err.message }
-  finally { buttons.forEach(b => { b.disabled = false }) }
+  } catch (err) {
+    setLive('bad', err.message)
+    if (el('receiptSlip').classList.contains('hidden')) {
+      showSlip('loginSlip')
+      el('err').textContent = err.message
+    }
+  } finally {
+    el('refresh').classList.remove('is-syncing')
+    buttons.forEach(b => { b.disabled = false })
+  }
 }
 function showReady(action, label) {
   page.querySelector('.rekey')?.remove()
   const bar = text('div', '', page, 'rekey')
   text('p', '密钥已验证，请点击按钮继续：', bar)
-  const actions = text('div', '', bar, 'actions')
-  const go = text('button', '立即' + label, actions, 'primary')
+  const actions = text('div', '', bar, 'rekey-actions')
+  const go = text('button', '立即' + label, actions, 'btn primary')
   go.type = 'button'
   go.onclick = () => {
     bar.remove()
     if (sessionKey) action(sessionKey)
   }
-  const cancel = text('button', '取消', actions)
+  const cancel = text('button', '取消', actions, 'btn small')
   cancel.type = 'button'
   cancel.onclick = () => bar.remove()
   page.prepend(bar)
@@ -281,16 +360,22 @@ function showReady(action, label) {
 }
 function login(e, action, label) {
   e.preventDefault()
+  el('err').textContent = ''
   const input = e.target.querySelector('input')
   const key = input.value
   input.value = ''
-  if (/\s/.test(key)) { statusLine.textContent = '密钥不能包含空白'; return }
+  if (/\s/.test(key)) {
+    if (action) setLive('bad', '密钥不能包含空白')
+    else el('err').textContent = '密钥不能包含空白'
+    return
+  }
   return run('login', {method:'POST', headers:{Authorization:'Bearer ' + key}}, async () => {
     setKey(key)
     if (await run('me') && action) showReady(action, label || '继续')
   })
 }
 el('login').onsubmit = login
+el('refresh').onclick = () => run('me')
 el('logout').onclick = () => run('logout', {method:'POST'})
 run('me')
 })()

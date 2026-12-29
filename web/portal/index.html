@@ -1,20 +1,48 @@
 <!doctype html>
 <html lang="zh-CN">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>我的用量小票</title>
-<link rel="stylesheet" href="/carpool-usage/app.css">
-<main>
-  <article>
-    <header><h1 id="member">我的用量小票</h1><button id="logout" hidden>退出登录</button></header>
-    <p id="status" role="status">正在核对登录状态…</p>
-    <form hidden id="login">
-      <label>访问密钥<input required type="password" autocomplete="off" placeholder="输入个人访问密钥"></label>
-      <button>查看小票</button>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>我的用量小票</title>
+  <link rel="stylesheet" href="/carpool-usage/app.css">
+</head>
+<body class="kp-user">
+<main class="counter">
+  <p id="boot" class="boot">正在核对登录状态…</p>
+
+  <section id="loginSlip" class="slip login-slip hidden" aria-labelledby="loginTitle">
+    <h1 id="loginTitle">我的用量小票</h1>
+    <form id="login" class="login-form">
+      <label class="field-label" for="key">访问密钥</label>
+      <div class="login-row">
+        <input id="key" class="input" type="password" required autocomplete="off" spellcheck="false">
+        <button class="btn primary" type="submit">查看小票</button>
+      </div>
+      <p class="hint">密钥仅用于登录，不会写入浏览器存储。</p>
+      <p id="err" class="err" role="alert"></p>
     </form>
+  </section>
+
+  <section id="receiptSlip" class="slip balance-slip hidden">
+    <div class="bal-head">
+      <h1>我的用量小票</h1>
+      <div class="bal-actions">
+        <button id="refresh" class="btn small" type="button">
+          <svg class="i-refresh" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.25 8a5.25 5.25 0 1 1-1.54-3.71"/><path d="M13.25 2.75v3h-3"/></svg>
+          <span class="sync-label">刷新</span>
+        </button>
+        <button id="logout" class="btn small" type="button">退出</button>
+      </div>
+    </div>
+    <div class="holder"><span id="member" class="holder-name"></span></div>
+    <div id="live" class="live" data-state="info" role="status">
+      <span class="live-dot" aria-hidden="true"></span><span id="status" class="live-text"></span>
+    </div>
     <div id="receipt"></div>
-  </article>
-  <footer>个人用量小票 · 金额单位 USD</footer>
+    <footer class="slip-foot"><span>个人用量小票</span><span class="num">USD</span></footer>
+  </section>
 </main>
 <script src="/carpool-usage/app.js"></script>
+</body>
 </html>
