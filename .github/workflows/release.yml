@@ -1,0 +1,81 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (e.g. v0.7.1)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Verify tag matches manifest and Cargo.toml
+        id: meta
+        run: |
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          PLUGIN_VER="$(python3 -c 'import json; print(json.load(open("plugin.json"))["version"])')"
+          CARGO_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
+          echo "tag=$TAG ver=$VER plugin=$PLUGIN_VER cargo=$CARGO_VER"
+          test "$VER" = "$PLUGIN_VER"
+          test "$VER" = "$CARGO_VER"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          if [[ "$TAG" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check JS syntax
+        run: |
+          for f in web/admin/*.js web/portal/*.js; do
+            node --check "$f"
+          done
+
+      - name: Run fmt, clippy, and tests in Bookworm container
+        run: |
+          docker run --rm --platform linux/amd64 -v "$PWD:/src:ro" -w /src \
+            -e CARGO_TARGET_DIR=/tmp/target rust:1.99.1-bookworm bash -euo pipefail -c '
+              rustup component add rustfmt clippy >/dev/null 2>&1 || true
+              cargo fmt --check
+              cargo clippy --all-targets
+              cargo test --locked
+            '
+
+      - name: Build Linux amd64 plugin artifact
+        run: |
+          bash packaging/build-linux.sh
+          (cd target/linux && sha256sum *.tar.gz > checksums.txt)
+          ls -lh target/linux/
+          cat target/linux/checksums.txt
+
+      - name: Publish GitHub Release
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          FLAGS=(--generate-notes)
+          if [ "${{ steps.meta.outputs.prerelease }}" = "true" ]; then
+            FLAGS+=(--prerelease)
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" target/linux/*.tar.gz target/linux/*.sha256 target/linux/checksums.txt --clobber
+          else
+            gh release create "$TAG" target/linux/*.tar.gz target/linux/*.sha256 target/linux/checksums.txt "${FLAGS[@]}"
+          fi

@@ -1,0 +1,55 @@
+# cpr-carpool-plus
+
+面向 [`codex-proxy-rs`](https://github.com/zyycn/codex-proxy-rs)（`>= 3.70.0, < 4.0.0`）的独立进程 Rust 插件（`trustedProcess`，零 SQLite），用于管理拼车池额度分配、成员按池独立计量、入站加速线路鉴权及热敏小票风自助用量查询页。
+
+## 核心功能
+
+- **成员与按池独立余量**：成员配置采用扁平 `pool_allocations` + 顶层 `is_owner` 角色（无跨池总计），限额池逐池显示份额、已用与剩余进度条，不限额池仅记录近 7 天实际消费；同提供方支持多池按序调度且已有会话严格锁池。
+- **拼车池管理**：对接 CPR 实时分组与官方周额度观测，支持换号重置周期与快速调整份额。
+- **加速线路与 CC Switch 一键导入**：内置 `/internal/edge-auth` 鉴权接口（适配边缘 Caddy `forward_auth`），配合自定义域名线路注册与 `expires_at_ms` 到期控制，与 CPR 原生出站代理互不冲突；自助页支持生成 `ccswitch://` 深链与复制配置。
+- **自助小票页（`/carpool-usage`）**：热敏小票视觉（内嵌 Iosevka 子集 `"KP Receipt"` 双字重字体，独立 `font/woff2` 插件资源），支持按需限时 Fast（30 / 60 / 120 分钟）与右侧三栏历史（用量统计 / 每日账本 + 热力图 / 消费明细，直读 CPR `host.scan_usage_records`）。
+- **原生 CPR 定价兜底**：插件不维护重复价格矩阵，完全信任 CPR 原生「系统设置 → 模型定价」；仅在极罕见请求费用未知时自动写入 `billing_pending` 挂起对应池子，补价后可在管理页顶部一键解除暂停。
+
+## 安装与自动检测更新
+
+### 方式一：CPR 原生 GitHub Release 更新源（推荐）
+
+在 CPR 管理端 → 插件管理中将 `carpool.carpool-plus` 更新来源绑定为：
+
+- 仓库：`konbakuyomu/cpr-carpool-plus`
+- 策略：`stable`（仅检测正式版 Release，由管理员确认后手动升级，不自动重启）
+
+### 方式二：本地构建 Linux amd64 安装包
+
+需要 Docker（构建镜像为 `rust:1.99.1-bookworm`）：
+
+```bash
+bash packaging/build-linux.sh
+```
+
+产物输出至 `target/linux/cpr-carpool-plus-<version>-x86_64-unknown-linux-gnu.tar.gz` 及 `.sha256`。
+
+## 插件配置字段
+
+| 字段 | 说明 |
+| --- | --- |
+| `edgeAuthSecret` | 边缘入口调用 `/internal/edge-auth` 的共享密钥（敏感字段） |
+| `sessionCookieSecret` | 自助页 `/carpool-usage` HMAC 会话签名密钥（敏感字段） |
+| `trustedInternalSources` | 允许访问 `/internal/edge-auth` 的可信内网源 IP 列表 |
+| `optionalNewApiBudgetViewPath` | 可选的独立预算只读视图文件路径 |
+| `defaultPriorProUsd` | Pro 账号周容量先验默认 USD（默认 `1766.0`） |
+| `defaultPriorPlusUsd` | Plus 账号周容量先验默认 USD（默认 `104.0`） |
+
+## 本地检查
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets
+cargo test
+node --check web/admin/*.js web/portal/*.js
+```
+
+## 开源协议
+
+- 代码协议：[Apache License 2.0](LICENSE)
+- 内嵌数字字体（`web/admin/kp-receipt-*.woff2` 及自助页同名子集）：Iosevka，遵循 SIL Open Font License 1.1
