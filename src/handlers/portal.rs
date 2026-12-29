@@ -159,54 +159,43 @@ async fn receipt(
     member: MemberPolicy,
     now: i64,
 ) -> Result<Value, u16> {
-    let mut providers = json!({});
+    let mut providers = BTreeMap::<String, Vec<Value>>::new();
     let mut facts = None;
-    for (provider, policy) in &member.provider_policies {
-        let (view, _) = View::load(host, id, provider, policy, now)
+    let is_owner = member.effective_is_owner();
+    for allocation in member.effective_allocations() {
+        let pool_id = &allocation.pool_id;
+        let pool = host
+            .get::<Pool>("pools", pool_id)
+            .await
+            .map_err(|_| 503u16)?
+            .ok_or(503u16)?;
+        let (view, _) = View::load(host, id, &pool.provider_id, is_owner, now)
             .await
             .map_err(|_| 503u16)?;
-        let mut pools = vec![];
-        for pool_id in std::iter::once(&policy.primary_pool_id)
-            .chain(policy.backup_pools.iter().map(|g| &g.pool_id))
-        {
-            let pool = host
-                .get::<Pool>("pools", pool_id)
-                .await
-                .map_err(|_| 503u16)?
-                .ok_or(503u16)?;
-            if pool.provider_id != *provider
-                || (pool_id != &policy.primary_pool_id && !pool.allow_backup_lend)
-            {
-                continue;
-            }
-            let balance = view
-                .balance(host, pool_id, &pool)
-                .await
-                .map_err(|_| 503u16)?;
-            if pool.display_name.trim().is_empty() && facts.is_none() {
-                facts = Some(management::accounts(host).await.map_err(|_| 503u16)?);
-            }
-            let mut reset = None;
-            for account in pool.account_epochs.keys() {
-                if let Some((window, _)) = management::weekly(host, account).await {
-                    reset = reset
-                        .into_iter()
-                        .chain(window.reset_at_ms.filter(|t| *t > now))
-                        .min();
-                }
-            }
-            let backup = pool_id != &policy.primary_pool_id;
-            let mut row = management::balance_fields(&balance, policy, backup, now);
-            row["pool_name"] = json!(management::pool_name(
-                &pool,
-                facts.as_deref().unwrap_or_default()
-            ));
-            row["is_backup"] = json!(backup);
-            row["metering_mode"] = json!(pool.metering_mode);
-            row["reset_at_ms"] = json!(reset);
-            pools.push(row);
+        let balance = view
+            .balance(host, pool_id, &pool, allocation.share_percent)
+            .await
+            .map_err(|_| 503u16)?;
+        if pool.display_name.trim().is_empty() && facts.is_none() {
+            facts = Some(management::accounts(host).await.map_err(|_| 503u16)?);
         }
-        providers[provider] = json!(pools);
+        let mut reset = None;
+        for account in pool.account_epochs.keys() {
+            if let Some((window, _)) = management::weekly(host, account).await {
+                reset = reset
+                    .into_iter()
+                    .chain(window.reset_at_ms.filter(|t| *t > now))
+                    .min();
+            }
+        }
+        let mut row = management::balance_fields(&balance);
+        row["pool_name"] = json!(management::pool_name(
+            &pool,
+            facts.as_deref().unwrap_or_default()
+        ));
+        row["metering_mode"] = json!(pool.metering_mode);
+        row["reset_at_ms"] = json!(reset);
+        providers.entry(pool.provider_id).or_default().push(row);
     }
     let mut lines = json!({});
     let mut free_base_url = None;
@@ -345,6 +334,7 @@ pub async fn handle(
         return Ok(cookie(&sign(&id, key, now / 1000), LIFE));
     }
     if path == "/carpool-usage/api/fast" {
+        member.normalize();
         let fast = &mut member.fast_policy;
         if fast.validate().is_err()
             || !fast.allowed

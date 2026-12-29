@@ -325,5 +325,5 @@ pub async fn run(host: &HostClient, config: &Config, now: i64) -> Result<(), Plu
             .collect();
         update_account(host, &account, &epoch, prior, &costs, now).await?;
     }
-    crate::pricing::refresh(host).await
+    Ok(())
 }

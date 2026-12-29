@@ -7,7 +7,11 @@
 <main>
   <header>
     <nav aria-label="管理页面"></nav>
-    <div class="row"><small role="status" id="status"></small><button id="sync">刷新</button></div>
+    <div class="row">
+      <small role="status" id="status" class="busy"></small>
+      <button id="audit" disabled>操作记录</button>
+      <button id="sync">刷新</button>
+    </div>
   </header>
   <section id="panel"></section>
 </main>
@@ -16,6 +20,5 @@
 <script src="members.js"></script>
 <script src="pools.js"></script>
 <script src="lines.js"></script>
-<script src="settings.js"></script>
 <script src="app.js"></script>
 </html>

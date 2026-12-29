@@ -1,7 +1,6 @@
 mod domain;
 mod handlers;
 mod ledger;
-mod pricing;
 #[cfg(test)]
 mod tests;
 

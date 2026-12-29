@@ -1,7 +1,6 @@
 use crate::{
-    domain::{EdgeLineRegistry, MemberPolicy, PolicyStore, Pool, ProviderMemberPolicy, metadata},
+    domain::{EdgeLineRegistry, MemberPolicy, MeteringMode, PolicyStore, Pool, metadata},
     ledger::{Balance, DAY, Holds, View, cycle::Cycle, reconcile::Index},
-    pricing::Matrix,
 };
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
@@ -18,7 +17,7 @@ use gateway_plugin_sdk::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const READ: [&str; 4] = ["overview", "audit", "accounts", "keys"];
 const EDIT: [&str; 4] = ["pools", "members", "lines", "billing"];
@@ -28,7 +27,8 @@ pub fn registration() -> ManagementRegistration {
     let mut routes = vec![];
     for name in READ.into_iter().chain(EDIT) {
         for method in ["GET", "POST"] {
-            if method == "POST" && !EDIT.contains(&name) {
+            if (method == "POST" && !EDIT.contains(&name)) || (method == "GET" && name == "billing")
+            {
                 continue;
             }
             routes.push(ManagementRoute {
@@ -53,7 +53,6 @@ pub fn registration() -> ManagementRegistration {
             "members.js",
             "pools.js",
             "lines.js",
-            "settings.js",
             "app.js",
         ]
         .map(|name| ManagementResource {
@@ -95,7 +94,7 @@ pub async fn write(
     let (ns, id) = match route {
         "portal_fast" => ("members", edit.id.as_str()),
         "billing" if edit.value.get("release").is_some() => ("members", edit.id.as_str()),
-        "billing" => ("pricing", "matrix"),
+        "billing" => return Err(PluginFault::new(ErrorCode::InvalidInput, "missing release")),
         "lines" => ("lines", "registry"),
         "pools" | "members" => (route, edit.id.as_str()),
         _ => return Err(PluginFault::new(ErrorCode::InvalidInput, "invalid route")),
@@ -147,13 +146,14 @@ pub async fn write(
         .await?;
         return Ok(json!({"deleted":true,"id":id}));
     }
-    if route == "billing" && ns == "members" {
+    if route == "billing" {
         let release = &v["release"];
         let mut member: MemberPolicy = serde_json::from_value(
             old.take()
                 .ok_or_else(|| PluginFault::new(ErrorCode::InvalidInput, "missing member"))?,
         )
         .map_err(invalid)?;
+        member.normalize();
         member.billing_pending.retain(|p| {
             p.pool_id != release["pool_id"]
                 || p.request_id.as_deref() != release["request_id"].as_str()
@@ -162,39 +162,45 @@ pub async fn write(
     } else if ns == "members" {
         v["billing_pending"] = old
             .as_ref()
-            .map_or_else(|| json!([]), |o| o["billing_pending"].clone());
+            .and_then(|o| o.get("billing_pending"))
+            .cloned()
+            .unwrap_or_else(|| json!([]));
     }
     v["version"] = json!(edit.version + 1);
     let value = match ns {
         "members" => {
-            let member: MemberPolicy = serde_json::from_value(v).map_err(invalid)?;
+            let mut member: MemberPolicy = serde_json::from_value(v).map_err(invalid)?;
+            member.normalize();
             member
                 .fast_policy
                 .validate()
                 .map_err(|msg| PluginFault::new(ErrorCode::InvalidInput, msg))?;
-            for (provider, policy) in &member.provider_policies {
-                if store
-                    .get::<Pool>("pools", &policy.primary_pool_id)
-                    .await?
-                    .is_none_or(|pool| pool.provider_id != *provider)
+            let mut seen = BTreeSet::new();
+            for allocation in &member.pool_allocations {
+                if !seen.insert(&allocation.pool_id) {
+                    return Err(PluginFault::new(ErrorCode::InvalidInput, "拼车池重复"));
+                }
+                if !allocation.share_percent.is_finite()
+                    || !(0.0..=100.0).contains(&allocation.share_percent)
                 {
                     return Err(PluginFault::new(
                         ErrorCode::InvalidInput,
-                        "主池不存在或提供方不匹配",
+                        "份额须在 0 到 100 之间",
                     ));
+                }
+                if store
+                    .get::<Pool>("pools", &allocation.pool_id)
+                    .await?
+                    .is_none()
+                {
+                    return Err(PluginFault::new(ErrorCode::InvalidInput, "拼车池不存在"));
                 }
             }
             json!(member)
         }
         "pools" => typed::<Pool>(v)?,
         "lines" => typed::<EdgeLineRegistry>(v)?,
-        _ => {
-            let mut matrix: Matrix = serde_json::from_value(v).map_err(invalid)?;
-            for row in &mut matrix.rows {
-                row.covered.clear();
-            }
-            json!(matrix)
-        }
+        _ => unreachable!(),
     };
     if ns == "pools" || ns == "members" {
         let (index, version) = store.read::<Index>("ledgers", "index").await?;
@@ -330,32 +336,21 @@ pub(super) async fn weekly(host: &HostClient, account: &str) -> Option<(QuotaWin
     Some((window, observed))
 }
 
-pub(super) fn balance_fields(
-    balance: &Balance,
-    policy: &ProviderMemberPolicy,
-    backup: bool,
-    now: i64,
-) -> Value {
-    let relax = policy.temporary_relax_until_ms.is_some_and(|t| t > now);
-    let share = if backup || policy.is_owner || relax {
-        100.
-    } else {
-        policy.share_percent
-    };
-    let amount = balance.capacity_usd * share / 100.;
-    let percent = balance.remaining_usd.map(|v| {
-        if amount > 0. {
-            (v / amount * 100.).clamp(0., 100.)
-        } else {
-            0.
-        }
-    });
+pub(super) fn balance_fields(balance: &Balance) -> Value {
+    let percent = balance
+        .remaining_usd
+        .zip(balance.allocated_usd)
+        .map(|(left, amount)| {
+            if amount > 0. {
+                (left / amount * 100.).clamp(0., 100.)
+            } else {
+                0.
+            }
+        });
     json!({
-        "capacity_usd":balance.capacity_usd, "remaining_usd":balance.remaining_usd,
-        "remaining_percent":percent, "share_percent":policy.share_percent,
-        "effective_share_percent":share, "is_owner":policy.is_owner, "relax_active":relax,
-        "relax_until_ms":policy.temporary_relax_until_ms, "outside_usd":balance.outside_usd,
-        "outside_remaining_usd":balance.outside_remaining_usd
+        "capacity_usd":balance.capacity_usd, "allocated_usd":balance.allocated_usd,
+        "consumed_usd":balance.consumed_usd, "remaining_usd":balance.remaining_usd,
+        "remaining_percent":percent
     })
 }
 
@@ -422,7 +417,7 @@ async fn overview(host: &HostClient, index: &Index, now: i64) -> Result<Value, P
         stats[id] = json!({
             "display_name":pool_name(&pool,&facts),"provider_id":pool.provider_id,
             "metering_mode":pool.metering_mode,"pool_topology":pool.pool_topology,
-            "allow_backup_lend":pool.allow_backup_lend,"accounts":rows,
+            "has_owner":false,"accounts":rows,
             "member_count":0,"allocated_share_percent":0.
         });
         pools.insert(id, pool);
@@ -439,46 +434,45 @@ async fn overview(host: &HostClient, index: &Index, now: i64) -> Result<Value, P
         if live.is_none() {
             deleted += 1;
         }
-        let mut providers = json!({});
-        for (provider, policy) in &member.provider_policies {
-            let primary = &policy.primary_pool_id;
+        let is_owner = member.effective_is_owner();
+        let mut rows = vec![];
+        for allocation in member.effective_allocations() {
+            let pool_id = &allocation.pool_id;
             let pool = pools
-                .get(primary)
-                .ok_or_else(|| PluginFault::new(ErrorCode::InvalidInput, "未找到成员主池"))?;
-            let (view, _) = View::load(host, id, provider, policy, now).await?;
-            let balance = view.balance(host, primary, pool).await?;
-            let mut row = balance_fields(&balance, policy, false, now);
-            let mut backups = vec![];
-            let mut names = vec![];
-            for grant in &policy.backup_pools {
-                if pools
-                    .get(&grant.pool_id)
-                    .is_some_and(|p| p.allow_backup_lend && p.provider_id == *provider)
-                {
-                    backups.push(&grant.pool_id);
-                    names.push(&stats[&grant.pool_id]["display_name"]);
+                .get(pool_id)
+                .ok_or_else(|| PluginFault::new(ErrorCode::InvalidInput, "未找到成员拼车池"))?;
+            let (view, _) = View::load(host, id, &pool.provider_id, is_owner, now).await?;
+            let balance = view
+                .balance(host, pool_id, pool, allocation.share_percent)
+                .await?;
+            let mut row = balance_fields(&balance);
+            let stat = &mut stats[pool_id];
+            row["pool_id"] = json!(pool_id);
+            row["pool_name"] = stat["display_name"].clone();
+            row["provider_id"] = json!(pool.provider_id);
+            row["metering_mode"] = json!(pool.metering_mode);
+            row["share_percent"] = json!(allocation.share_percent);
+            row["effective_share_percent"] = json!(if is_owner {
+                100.
+            } else {
+                allocation.share_percent
+            });
+            row["is_owner"] = json!(is_owner);
+            row["reset_at_ms"] = json!(resets[pool_id]);
+            rows.push(row);
+            if live.is_some() && member.enabled {
+                stat["member_count"] = json!(stat["member_count"].as_u64().unwrap() + 1);
+                if is_owner {
+                    stat["has_owner"] = json!(true);
+                } else if !matches!(pool.metering_mode, MeteringMode::Unlimited) {
+                    stat["allocated_share_percent"] = json!(
+                        stat["allocated_share_percent"].as_f64().unwrap()
+                            + allocation.share_percent
+                    );
                 }
             }
-            row["primary_pool_id"] = json!(primary);
-            row["primary_pool_name"] = stats[primary]["display_name"].clone();
-            row["backup_pool_ids"] = json!(backups);
-            row["backup_pool_names"] = json!(names);
-            row["backup_active"] = json!(
-                !backups.is_empty()
-                    && balance
-                        .remaining_usd
-                        .is_some_and(|v| v <= 0. || balance.capacity_usd <= 0.)
-            );
-            row["reset_at_ms"] = json!(resets[primary]);
-            providers[provider] = row;
-            if live.is_some() && member.enabled {
-                let stat = &mut stats[primary];
-                stat["member_count"] = json!(stat["member_count"].as_u64().unwrap() + 1);
-                stat["allocated_share_percent"] =
-                    json!(stat["allocated_share_percent"].as_f64().unwrap() + policy.share_percent);
-            }
         }
-        balances[id] = json!({"display_name":member.display_name,"providers":providers,
+        balances[id] = json!({"display_name":member.display_name,"pools":rows,
             "host_exists":live.is_some(),"host_name":live.map(|k|&k["name"]),
             "host_enabled":live.map(|k|&k["enabled"]),"host_groups":live.map(|k|&k["groups"])
         });
@@ -487,18 +481,6 @@ async fn overview(host: &HostClient, index: &Index, now: i64) -> Result<Value, P
         .iter()
         .filter(|k| balances.get(k["id"].as_str().unwrap()).is_none())
         .collect();
-    let matrix = host
-        .get::<Matrix>("pricing", "matrix")
-        .await?
-        .unwrap_or_default();
-    let missing = matrix
-        .rows
-        .iter()
-        .filter(|r| {
-            !r.allowed_service_tiers.contains("default")
-                || !r.allowed_service_tiers.is_subset(&r.covered)
-        })
-        .count();
     let holds = host
         .get::<Holds>("ledgers", "holds")
         .await?
@@ -506,7 +488,7 @@ async fn overview(host: &HostClient, index: &Index, now: i64) -> Result<Value, P
     Ok(json!({
         "ledgers":ledgers,"holds":holds.len(),"pools":index.pools.len(),"members":index.members.len(),
         "pool_stats":stats,"member_balances":balances,"unbound_groups":unbound,"unmanaged_keys":unmanaged,
-        "alerts":{"billing_pending_count":pending,"missing_price_count":missing,"deleted_member_count":deleted,
+        "alerts":{"billing_pending_count":pending,"deleted_member_count":deleted,
             "unmanaged_key_count":unmanaged.len(),"unbound_group_count":unbound.len()}
     }))
 }
@@ -575,11 +557,6 @@ async fn read(host: &HostClient, route: &str, now: i64) -> Result<Value, PluginF
             .await?
             .unwrap_or_else(|| json!({"version":0,"lines":{}}))),
         "audit" => audit(host, now).await,
-        "billing" => Ok(json!(
-            host.get::<Matrix>("pricing", "matrix")
-                .await?
-                .unwrap_or_default()
-        )),
         "overview" | "pools" | "members" => {
             let index = host
                 .get::<Index>("ledgers", "index")
@@ -594,7 +571,12 @@ async fn read(host: &HostClient, route: &str, now: i64) -> Result<Value, PluginF
             } else {
                 index.members
             } {
-                if let Some(v) = host.get::<Value>(route, &id).await? {
+                if route == "members" {
+                    if let Some(mut member) = host.get::<MemberPolicy>(route, &id).await? {
+                        member.normalize();
+                        data[id] = json!(member);
+                    }
+                } else if let Some(v) = host.get::<Value>(route, &id).await? {
                     data[id] = v;
                 }
             }
@@ -611,6 +593,8 @@ pub async fn handle(
     let now = super::now_ms();
     let result = if call.request.method == "GET" {
         read(&call.host, route, now).await
+    } else if call.request.method != "POST" {
+        Err(PluginFault::new(ErrorCode::InvalidInput, "invalid method"))
     } else {
         match serde_json::from_slice::<Edit>(&call.payload) {
             Ok(mut edit) => {

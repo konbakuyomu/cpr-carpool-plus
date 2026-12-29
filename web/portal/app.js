@@ -217,7 +217,7 @@ function render(data) {
     const name = provider === 'openai' ? 'OpenAI' : provider === 'xai' ? 'Grok' : provider
     text('h2', name + ' · 拼车额度', section, 'pool-head')
     for (const pool of pools) {
-      const title = (pool.is_backup ? '备用池 · ' : '主池 · ') + pool.pool_name
+      const title = pool.pool_name
       const win = quota(section, title, pool.remaining_percent, pool.remaining_usd)
       if (pool.reset_at_ms) {
         const reset = text('div', '', win, 'win-foot num')
@@ -225,10 +225,6 @@ function render(data) {
           reset.textContent = pool.reset_at_ms > Date.now() ? left(pool.reset_at_ms) + '后重置' : '已到重置时间'
         })
       }
-    }
-    const {outside_usd: used, outside_remaining_usd: remaining} = pools[0]
-    if (remaining != null) {
-      quota(section, '池外近 7 天', remaining > 0 ? remaining / (remaining + used) * 100 : 0, remaining, used)
     }
   }
 

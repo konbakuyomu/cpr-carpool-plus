@@ -14,14 +14,12 @@ function poolEditor(id, selectedGroup) {
     const type = field(options, '池类型', p.pool_topology, entries(types))
     const prior = field(form, '每账号先验 USD（0 使用套餐先验）', p.default_account_prior_usd ?? 0, 'number')
     prior.required = true
-    const lend = field(form, '允许借给备用池', p.allow_backup_lend, 'checkbox')
-    const hint = field(advanced(form), '选择偏好', p.selection_hint)
     return () => {
       const provider = id ? p.provider_id : groups[group.selectedIndex].provider_id
       return save('pools', id ?? group.value, {
         ...p, provider_id: provider, display_name: name.value.trim(), account_epochs: p.account_epochs ?? {},
-        metering_mode: meter.value, pool_topology: type.value, allow_backup_lend: lend.checked,
-        default_account_prior_usd: prior.valueAsNumber, selection_hint: hint.value.trim() || null
+        metering_mode: meter.value, pool_topology: type.value,
+        default_account_prior_usd: prior.valueAsNumber
       })
     }
   })
@@ -50,7 +48,6 @@ function poolsView() {
     pill(title, p.provider_id, 'info')
     pill(title, types[p.pool_topology])
     pill(title, modes[p.metering_mode])
-    if (p.allow_backup_lend) pill(title, '可外借', 'good')
     btn(header, '编辑', () => poolEditor(id))
     for (const a of p.accounts) {
       const line = row(card)
@@ -59,7 +56,7 @@ function poolsView() {
       if (a.used_percent == null) el(line, 'small', '官方周额度暂无观测', 'grow')
       else {
         const meter = el(line, 'div', null, 'grow')
-        bar(meter, a.used_percent, '官方周额度已用 ' + pct(a.used_percent), a.limit_reached)
+        bar(meter, a.used_percent, '官方周额度已用 ' + pct(a.used_percent), a.limit_reached ? 'over' : '')
         if (a.reset_at_ms > Date.now()) el(meter, 'small', left(a.reset_at_ms) + '后重置')
         meter.title = '观测于 ' + date(a.observed_at_ms)
       }
@@ -76,32 +73,31 @@ function poolsView() {
     const summary = row(card)
     el(summary, 'h3', '池内成员 · ' + p.member_count)
     const total = p.allocated_share_percent
-    const tip = total > 100 ? ' · 超额分配' : total < 100 ? ' · 未分满' : ''
-    pill(summary, '总份额 ' + pct(total) + tip, total > 100 ? 'error' : total < 100 ? 'warn' : 'good')
+    const unlimited = p.metering_mode === 'unlimited'
+    const text = unlimited ? '不限额' : '普通成员 ' + pct(total) + (p.has_owner ? ' · 车主兜底' : '')
+    pill(summary, text, total > 100 ? 'over' : 'num')
     for (const [key,m] of entries(data.members)) {
-      if (!data.overview.member_balances[key].host_exists) continue
-      const policy = m.provider_policies[p.provider_id]
-      if (policy?.primary_pool_id !== id) continue
-      const update = patch => save('members', key, {...m, provider_policies: {
-        ...m.provider_policies, [p.provider_id]: {...policy, ...patch}
-      }})
+      const host = data.overview.member_balances[key]
+      if (!host.host_exists) continue
+      const balance = host.pools.find(pool => pool.pool_id === id)
+      if (!balance) continue
       const line = row(card)
       el(line, 'span', m.display_name, 'grow')
       if (!m.enabled) pill(line, '已停用（不计份额）')
-      if (policy.is_owner) pill(line, '车主', 'info')
-      if (policy.temporary_relax_until_ms > Date.now()) pill(line, '不限至 ' + date(policy.temporary_relax_until_ms), 'warn')
-      const share = field(line, '份额 %', policy.share_percent, 'number')
+      if (m.is_owner) pill(line, '车主', 'info')
+      const remaining = unlimited ? '不限额 · 近 7 天' : '余量 ' + usd(balance.remaining_usd) + ' · '
+      el(line, 'small', remaining + '已用 ' + usd(balance.consumed_usd), 'num')
+      if (unlimited || m.is_owner) continue
+      const share = field(line, '份额 %', balance.share_percent, 'number')
       share.max = '100'
       share.required = true
       btn(line, '保存份额', async () => {
         if (!share.reportValidity()) return
-        await update({share_percent: share.valueAsNumber})
+        const pool_allocations = m.pool_allocations.map(a =>
+          a.pool_id === id ? {...a, share_percent: share.valueAsNumber} : a)
+        await save('members', key, {...m, pool_allocations})
         await load()
       })
-      btn(line, '临时不限份额', () => modal(m.display_name + ' · ' + p.display_name, form => {
-        const end = relaxFields(form, policy, () => id)
-        return () => update({temporary_relax_until_ms: timestamp(end)})
-      }))
     }
   }
 }

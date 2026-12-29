@@ -1,8 +1,6 @@
 pub mod cycle;
 pub mod reconcile;
-use crate::domain::{
-    MemberPolicy, MeteringMode, PendingBillingHold, PolicyStore, Pool, ProviderMemberPolicy,
-};
+use crate::domain::{MemberPolicy, MeteringMode, PendingBillingHold, PolicyStore, Pool};
 use cycle::Cycle;
 use gateway_plugin_sdk::{
     PluginFault,
@@ -26,6 +24,7 @@ pub struct Charge {
     pub account: String,
     pub pool: String,
     pub epoch: String,
+    #[serde(default)]
     outside: bool,
 }
 
@@ -34,6 +33,7 @@ pub struct Hold {
     member: String,
     provider: String,
     pool: String,
+    #[serde(default)]
     outside: bool,
     expires: i64,
     usd: f64,
@@ -186,18 +186,14 @@ pub async fn settle(store: &impl PolicyStore, x: Completion<'_>) -> Result<(), P
     let Some(mut member) = member else {
         return Ok(());
     };
-    let Some(policy) = member.provider_policies.get(x.provider) else {
-        return Ok(());
-    };
     let mut matched = None;
-    for id in std::iter::once(&policy.primary_pool_id)
-        .chain(policy.backup_pools.iter().map(|g| &g.pool_id))
-    {
-        if let Some(pool) = store.get::<Pool>("pools", id).await?
+    for allocation in member.effective_allocations() {
+        let id = allocation.pool_id;
+        if let Some(pool) = store.get::<Pool>("pools", &id).await?
             && pool.provider_id == x.provider
             && let Some(epoch) = pool.account_epochs.get(x.account)
         {
-            matched = Some((id.clone(), epoch.clone()));
+            matched = Some((id, epoch.clone()));
             break;
         }
     }
@@ -211,13 +207,13 @@ pub async fn settle(store: &impl PolicyStore, x: Completion<'_>) -> Result<(), P
     {
         return Ok(());
     }
-    let outside = pool != policy.primary_pool_id;
     if x.usd.is_none()
         && !member
             .billing_pending
             .iter()
             .any(|h| h.request_id.as_deref() == Some(x.id))
     {
+        member.normalize();
         member.billing_pending.push(PendingBillingHold {
             pool_id: pool.clone(),
             request_id: Some(x.id.into()),
@@ -234,7 +230,7 @@ pub async fn settle(store: &impl PolicyStore, x: Completion<'_>) -> Result<(), P
             account: x.account.into(),
             pool,
             epoch,
-            outside,
+            outside: false,
         },
     );
     store.save("ledgers", &key, &journal, version).await?;
@@ -261,16 +257,16 @@ pub async fn release(
 pub struct Balance {
     pub capacity_usd: f64,
     pub remaining_usd: Option<f64>,
-    pub outside_usd: f64,
+    pub allocated_usd: Option<f64>,
+    pub consumed_usd: f64,
     pub held_usd: f64,
-    pub outside_remaining_usd: Option<f64>,
     #[serde(skip)]
     reserve: f64,
 }
 
 pub struct View<'a> {
     pub member: &'a str,
-    pub policy: &'a ProviderMemberPolicy,
+    pub is_owner: bool,
     pub provider: &'a str,
     pub now: i64,
     pub usage: Vec<Charge>,
@@ -281,7 +277,7 @@ impl<'a> View<'a> {
         store: &impl PolicyStore,
         member: &'a str,
         provider: &'a str,
-        policy: &'a ProviderMemberPolicy,
+        is_owner: bool,
         now: i64,
     ) -> Result<(Self, Option<u64>), PluginFault> {
         let (holds, version) = store.read::<Holds>("ledgers", "holds").await?;
@@ -289,7 +285,7 @@ impl<'a> View<'a> {
             Self {
                 member,
                 provider,
-                policy,
+                is_owner,
                 now,
                 holds: holds.unwrap_or_default(),
                 usage: recent(store, member, provider, now).await?,
@@ -302,8 +298,8 @@ impl<'a> View<'a> {
         store: &impl PolicyStore,
         id: &str,
         pool: &Pool,
+        share_percent: f64,
     ) -> Result<Balance, PluginFault> {
-        let backup = id != self.policy.primary_pool_id;
         let mut capacity = 0.;
         let mut consumed = 0.;
         let mut free = 0.;
@@ -360,34 +356,12 @@ impl<'a> View<'a> {
             .filter(|h| h.member == self.member && h.pool == id)
             .map(|h| h.usd)
             .sum::<f64>();
-        let outside = self
-            .usage
-            .iter()
-            .filter(|x| x.outside)
-            .filter_map(|x| x.usd)
-            .sum::<f64>();
-        let outside_held = active
-            .clone()
-            .filter(|h| h.member == self.member && h.outside)
-            .map(|h| h.usd)
-            .sum::<f64>();
         let pool_held = active.filter(|h| h.pool == id).map(|h| h.usd).sum::<f64>();
-        let share = if backup
-            || self.policy.is_owner
-            || self
-                .policy
-                .temporary_relax_until_ms
-                .is_some_and(|t| t > self.now)
-        {
-            100.
-        } else {
-            self.policy.share_percent
-        };
-        let remaining = (!matches!(pool.metering_mode, MeteringMode::Unlimited)).then(|| {
-            (capacity * share / 100. - consumed - held)
-                .min(free - pool_held)
-                .max(0.)
-        });
+        let effective_share = if self.is_owner { 100. } else { share_percent };
+        let allocated = (!matches!(pool.metering_mode, MeteringMode::Unlimited))
+            .then_some(capacity * effective_share / 100.);
+        let remaining =
+            allocated.map(|amount| (amount - consumed - held).min(free - pool_held).max(0.));
         let reserve = if matches!(pool.metering_mode, MeteringMode::QuotaPercent) {
             capacity * 0.0025
         } else {
@@ -396,12 +370,9 @@ impl<'a> View<'a> {
         Ok(Balance {
             capacity_usd: capacity,
             remaining_usd: remaining,
-            outside_usd: outside,
+            allocated_usd: allocated,
+            consumed_usd: consumed,
             held_usd: held,
-            outside_remaining_usd: self
-                .policy
-                .outside_pool_rolling_7d_usd_limit
-                .map(|l| (l - outside - outside_held).max(0.)),
             reserve,
         })
     }
@@ -413,16 +384,12 @@ impl<'a> View<'a> {
         request: &str,
         id: &str,
         pool: &Pool,
+        share_percent: f64,
     ) -> Result<bool, PluginFault> {
-        let balance = self.balance(store, id, pool).await?;
-        let outside = id != self.policy.primary_pool_id;
+        let balance = self.balance(store, id, pool, share_percent).await?;
         if balance
             .remaining_usd
             .is_some_and(|left| left <= 0. || left < balance.reserve)
-            || outside
-                && balance
-                    .outside_remaining_usd
-                    .is_some_and(|left| left < balance.reserve)
         {
             return Ok(false);
         }
@@ -432,7 +399,7 @@ impl<'a> View<'a> {
                 member: self.member.into(),
                 provider: self.provider.into(),
                 pool: id.into(),
-                outside,
+                outside: false,
                 expires: self.now + HOLD_MS,
                 usd: balance.reserve,
             },

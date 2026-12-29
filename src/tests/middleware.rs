@@ -208,6 +208,7 @@ impl Host {
                 Message::Callback {
                     id, method, params, ..
                 } => {
+                    assert_ne!(params["namespace"], "pricing");
                     let result = match method.as_str() {
                         STATE_GET if self.offline => {
                             write_frame(
@@ -357,19 +358,6 @@ impl Host {
                             .unwrap();
                             continue;
                         }
-                        "host.services.call" => {
-                            assert_eq!(params["operation"], "pricing.evaluate");
-                            let mut estimates = vec![];
-                            for p in params["input"]["items"].as_array().unwrap() {
-                                assert_eq!(p["tokens"]["image_input_tokens"], "0");
-                                assert_eq!(p["tokens"]["image_output_tokens"], "0");
-                                estimates.push(json!({"status":"estimated","id":p["id"],
-                                    "cost":{"kind":"known","source":"calculated","currency":"USD","amount":if p["service_tier"]=="priority"{"0"}else{"1"}},
-                                    "breakdown":{"input_amount":"1","output_amount":"0","cache_read_amount":"0","cache_write_amount":"0",
-                                        "standard_amount":"1","long_context_billing_applied":false,"custom_multiplier_bps":10000}}));
-                            }
-                            json!({"Ok":{"items":estimates}})
-                        }
                         "host.usage.records.scan" => {
                             let query: gateway_plugin_sdk::call::services::usage::ScanUsageRecords =
                                 serde_json::from_slice(&frame.payload).unwrap();
@@ -416,9 +404,6 @@ impl Host {
                                     params["namespace"].as_str().unwrap(),
                                     params["key"].as_str().unwrap(),
                                 ) {
-                                    ("pricing", "matrix") if stage != Stage::Maintenance => {
-                                        super::prices()
-                                    }
                                     ("members", "k") => self.member.clone(),
                                     ("lines", "registry") => self.lines.clone(),
                                     ("pools", "a") => pool("one"),
@@ -858,7 +843,7 @@ async fn timed_fast_and_turn_state_reach_scheduler() {
         let result = host
             .call(Stage::Scheduling, json!(schedule_request()), &[])
             .await;
-        assert_eq!(result["decision"], "reject");
+        assert_eq!(result["decision"], "delegate_filtered");
     }
     host.call(Stage::Request, request(&[h("session_id", "session")]), &[])
         .await;
@@ -910,7 +895,12 @@ async fn portal_session_csrf_and_rate() {
     assert_eq!(body["providers"]["p"][0]["remaining_usd"], 50.);
     assert_eq!(body["display_name"], "test");
     assert_eq!(body["providers"]["p"][0]["pool_name"], "甲");
+    assert_eq!(body["providers"]["p"][1]["pool_name"], "乙");
+    assert_eq!(body["providers"]["p"][1]["allocated_usd"], 25.);
+    assert_eq!(body["providers"]["p"][1]["consumed_usd"], 0.);
     for pool in body["providers"]["p"].as_array().unwrap() {
+        assert!(pool.get("is_backup").is_none());
+        assert!(pool.get("outside_usd").is_none());
         assert!(pool.get("pool_id").is_none());
     }
     assert_eq!(body["providers"]["p"][0]["remaining_percent"], 100.);
@@ -1002,7 +992,7 @@ async fn maintenance_recovers_missing_event_without_double_charging() {
 }
 
 #[tokio::test]
-async fn reconcile_quota_price_and_oauth_rotation() {
+async fn reconcile_quota_and_oauth_rotation() {
     let mut host = Host::start().await;
     let mut policy = pool("one");
     policy["account_epochs"]["one"] = json!("1");
@@ -1013,23 +1003,10 @@ async fn reconcile_quota_price_and_oauth_rotation() {
         ("ledgers".into(), "index".into()),
         (json!({"members":["k"],"pools":["a"]}), 1),
     );
-    let pricing = ("pricing".into(), "matrix".into());
-    host.records.insert(pricing.clone(), (super::prices(), 1));
     host.call(Stage::Maintenance, json!({}), &[]).await;
     let c = &host.records[&("ledgers".into(), "active.one.1".into())].0;
     assert_eq!(c["capacity"], 1766.);
     assert_eq!(c["unattributed_external"], 2.);
-    assert_eq!(
-        host.records[&pricing].0["rows"][0]["covered"],
-        json!(["default"])
-    );
-    host.member["fast_policy"] = json!({"allowed":true,"mode":"enabled"});
-    host.call(Stage::Request, request(&[]), &[]).await;
-    assert_eq!(
-        host.call(Stage::Scheduling, json!(schedule_request()), &[])
-            .await["decision"],
-        "reject"
-    );
     host.identity = "changed".into();
     host.call(Stage::Maintenance, json!({}), &[]).await;
     assert_eq!(
@@ -1049,7 +1026,15 @@ async fn management_registration_and_version_conflict() {
     host.call(Stage::Registration, json!({}), &[]).await;
     let registration: Value = serde_json::from_slice(&host.response).unwrap();
     assert_eq!(registration["pages"][0]["entry"], "web/admin/index.html");
-    assert_eq!(registration["routes"].as_array().unwrap().len(), 12);
+    assert_eq!(registration["routes"].as_array().unwrap().len(), 11);
+    assert!(!registration.to_string().contains("settings.js"));
+    assert!(
+        !registration["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["path"] == "api/billing" && r["method"] == "GET")
+    );
     let edit = json!({"request":{"method":"POST","path":"api/lines","query":"","content_type":"application/json"},
         "edit":{"id":"registry","version":1,"value":lines()}});
     assert_eq!(
@@ -1073,6 +1058,18 @@ async fn management_registration_and_version_conflict() {
     assert_eq!(entry["version"], 2);
     assert_eq!(entry["action"], "更新线路配置");
     assert_eq!(entry["target_name"], "线路配置");
+    let log = host
+        .records
+        .iter_mut()
+        .find(|((ns, _), _)| ns == "audit")
+        .unwrap()
+        .1;
+    log.0["entries"][0] = json!({"route":"billing","id":"matrix","version":1});
+    let req = json!({"request":{"method":"GET","path":"api/audit","query":""}});
+    assert_eq!(host.call(Stage::Management, req, &[]).await["status"], 200);
+    let body: Value = serde_json::from_slice(&host.response).unwrap();
+    assert_eq!(body["entries"][0]["action"], "更新价格覆盖");
+    assert_eq!(body["entries"][0]["target_name"], "价格矩阵");
 }
 
 #[tokio::test]
@@ -1125,6 +1122,11 @@ async fn portal_fast_permissions_timer_and_audit() {
         );
     }
     host.member["fast_policy"] = json!({"allowed":true,"mode":"default"});
+    host.member
+        .as_object_mut()
+        .unwrap()
+        .remove("pool_allocations");
+    host.member["provider_policies"] = json!({"p":{"primary_pool_id":"a","share_percent":30}});
     let bad = http("/carpool-usage/api/fast?mode=timed&minutes=10", &headers);
     assert_eq!(host.call(Stage::Http, bad, &[]).await["status"], 400);
     assert!(host.records.is_empty());
@@ -1134,6 +1136,7 @@ async fn portal_fast_permissions_timer_and_audit() {
         200
     );
     let body: Value = serde_json::from_slice(&host.response).unwrap();
+    assert_eq!(body["providers"]["p"][0]["allocated_usd"], 30.);
     let fast = &body["fast_policy"];
     assert_eq!(fast["mode"], "timed");
     assert_eq!(fast["effective"], "enabled");
@@ -1142,6 +1145,7 @@ async fn portal_fast_permissions_timer_and_audit() {
     let standard = http("/carpool-usage/api/fast?mode=default", &headers);
     assert_eq!(host.call(Stage::Http, standard, &[]).await["status"], 200);
     let restored: Value = serde_json::from_slice(&host.response).unwrap();
+    assert_eq!(restored["providers"], body["providers"]);
     assert_eq!(
         restored["fast_policy"],
         json!({"allowed":true,"mode":"default","effective":"default","until_ms":null})
@@ -1286,7 +1290,7 @@ async fn management_overview() {
         .push(json!({"id":"off","name":"停用","enabled":true}));
     let mut disabled = member();
     disabled["enabled"] = json!(false);
-    disabled["provider_policies"]["p"]["share_percent"] = json!(0.);
+    disabled["pool_allocations"][0]["share_percent"] = json!(0.);
     host.records
         .insert(("members".into(), "off".into()), (disabled, 1));
     host.records
@@ -1294,17 +1298,30 @@ async fn management_overview() {
     host.records.insert(
         ("ledgers".into(), "index".into()),
         (
-            json!({"pools":["a","b"],"members":["k","removed","off","new"]}),
+            json!({"pools":["a","b","c"],"members":["k","removed","off","new","owner"]}),
             1,
         ),
     );
+    let mut owner = member();
+    owner["is_owner"] = json!(true);
+    host.keys
+        .push(json!({"id":"owner","name":"车主","enabled":true}));
+    host.records
+        .insert(("members".into(), "owner".into()), (owner, 1));
+    let mut unlimited = pool("three");
+    unlimited["metering_mode"] = json!("unlimited");
+    host.records
+        .insert(("pools".into(), "c".into()), (unlimited, 1));
     host.member["billing_pending"] = json!([{"pool_id":"a"}]);
     let req = json!({"request":{"method":"GET","path":"api/overview","query":""}});
     assert_eq!(host.call(Stage::Management, req, &[]).await["status"], 200);
     let body: Value = serde_json::from_slice(&host.response).unwrap();
     let pool = &body["pool_stats"]["a"];
     assert_eq!(pool["display_name"], "甲");
-    assert_eq!(pool["member_count"], 1);
+    assert_eq!(pool["member_count"], 2);
+    assert_eq!(pool["has_owner"], true);
+    assert_eq!(body["pool_stats"]["b"]["allocated_share_percent"], 25.);
+    assert_eq!(body["pool_stats"]["c"]["allocated_share_percent"], 0.);
     assert_eq!(pool["allocated_share_percent"], 50.);
     assert_eq!(pool["accounts"][0]["used_percent"], 2.);
     assert_eq!(
@@ -1317,15 +1334,21 @@ async fn management_overview() {
     assert_eq!(members["k"]["host_enabled"], true);
     assert_eq!(members["k"]["host_groups"], json!(["a"]));
     assert_eq!(members["off"]["host_exists"], true);
-    assert_eq!(members["off"]["providers"]["p"]["remaining_usd"], 0.);
-    assert_eq!(members["off"]["providers"]["p"]["remaining_percent"], 0.);
+    assert_eq!(members["off"]["pools"][0]["remaining_usd"], 0.);
+    assert_eq!(members["off"]["pools"][0]["remaining_percent"], 0.);
     assert!(members.get("new").is_none());
     assert_eq!(members["removed"]["host_exists"], false);
-    let balance = &members["k"]["providers"]["p"];
+    let balance = &members["k"]["pools"][0];
     assert_eq!(balance["remaining_percent"], 100.);
     assert_eq!(balance["remaining_usd"], 50.);
-    assert_eq!(balance["backup_pool_names"], json!(["乙"]));
-    assert_eq!(balance["backup_active"], false);
+    assert_eq!(balance["pool_id"], "a");
+    assert_eq!(members["k"]["pools"][1]["pool_name"], "乙");
+    assert_eq!(members["k"]["pools"][1]["allocated_usd"], 25.);
+    assert_eq!(members["k"]["pools"][2]["remaining_usd"], Value::Null);
+    assert_eq!(
+        members["owner"]["pools"][0]["effective_share_percent"],
+        100.
+    );
     assert_eq!(
         body["unbound_groups"],
         json!([
@@ -1339,6 +1362,97 @@ async fn management_overview() {
     );
     assert_eq!(
         body["alerts"],
-        json!({"unmanaged_key_count":1,"unbound_group_count":2,"billing_pending_count":1,"missing_price_count":0,"deleted_member_count":1})
+        json!({"unmanaged_key_count":1,"unbound_group_count":2,"billing_pending_count":1,"deleted_member_count":1})
+    );
+}
+
+#[tokio::test]
+async fn legacy_policy_is_read_without_mutation_and_normalized_on_save() {
+    let mut host = Host::start().await;
+    host.member = json!({
+        "enabled":true,"display_name":"legacy","version":4,"budget_subject":"keep",
+        "provider_policies":{
+            "p":{"primary_pool_id":"a","share_percent":17,"is_owner":true,
+                "backup_pools":[{"pool_id":"b"}],"outside_pool_rolling_7d_usd_limit":2,
+                "temporary_relax_until_ms":9999999999999_i64},
+            "q":{"primary_pool_id":"a","share_percent":22}
+        },
+        "fast_policy":{"allowed":true,"mode":"default"},"line_grants":{"route":{"enabled":true}}
+    });
+    let legacy = host.member.clone();
+    host.records.insert(
+        ("ledgers".into(), "index".into()),
+        (json!({"members":["k"],"pools":["a","b"]}), 1),
+    );
+    let get = json!({"request":{"method":"GET","path":"api/members","query":""}});
+    assert_eq!(host.call(Stage::Management, get, &[]).await["status"], 200);
+    let members: Value = serde_json::from_slice(&host.response).unwrap();
+    assert_eq!(members["k"]["is_owner"], true);
+    assert_eq!(
+        members["k"]["pool_allocations"],
+        json!([{"pool_id":"a","share_percent":17.}])
+    );
+    assert!(members["k"].get("provider_policies").is_none());
+    assert!(!host.records.contains_key(&("members".into(), "k".into())));
+    let edit = json!({"request":{"method":"POST","path":"api/members","query":"","content_type":"application/json"},
+        "edit":{"id":"k","version":4,"value":legacy}});
+    assert_eq!(host.call(Stage::Management, edit, &[]).await["status"], 200);
+    let saved = &host.records[&("members".into(), "k".into())].0;
+    assert_eq!(saved["version"], 5);
+    assert_eq!(saved["budget_subject"], "keep");
+    assert_eq!(saved["line_grants"]["route"]["enabled"], true);
+    assert_eq!(saved["pool_allocations"], members["k"]["pool_allocations"]);
+    assert_eq!(saved["is_owner"], true);
+    assert!(saved.get("provider_policies").is_none());
+}
+
+#[tokio::test]
+async fn unavailable_cost_pauses_until_billing_post_releases_hold() {
+    let mut host = Host::start().await;
+    host.member["pool_allocations"] = json!([]);
+    host.member["provider_policies"] =
+        json!({"p":{"primary_pool_id":"b","share_percent":0,"is_owner":true}});
+    host.member["budget_subject"] = json!("legacy-budget");
+    let at = crate::handlers::now_ms() - 600;
+    host.scans.push(json!({"kind":"record","value":{"id":"unknown","routing_group_refs":[],"recovered":false,"request_counted":true,"usage_counted":true,
+        "data":{"client_key_ref":"k","account_ref":"two","provider":"p","operation":"responses","protocol":"openai","endpoint":"responses",
+        "client_transport":"http","started_at_ms":at-10,"completed_at_ms":at,"outcome":"succeeded","tokens":{},
+        "cost":{"kind":"unavailable"}}}}));
+    host.call(Stage::Maintenance, json!({}), &[]).await;
+    let hold = json!({"pool_id":"b","request_id":"unknown"});
+    let pending = &host.records[&("members".into(), "k".into())].0;
+    assert_eq!(pending["is_owner"], true);
+    assert_eq!(
+        pending["pool_allocations"],
+        json!([{"pool_id":"b","share_percent":0.}])
+    );
+    assert!(pending.get("provider_policies").is_none());
+    assert_eq!(
+        host.records[&("members".into(), "k".into())].0["billing_pending"],
+        json!([hold])
+    );
+    assert_eq!(
+        host.call(Stage::Request, request(&[]), &[]).await["status"],
+        403
+    );
+    let mut edit = json!({"request":{"method":"POST","path":"api/billing","query":"","content_type":"application/json"},
+        "edit":{"id":"k","version":2,"value":{"rows":[]}}});
+    assert_eq!(
+        host.call(Stage::Management, edit.clone(), &[]).await["status"],
+        400
+    );
+    edit["edit"]["value"] = json!({"release":hold});
+    assert_eq!(host.call(Stage::Management, edit, &[]).await["status"], 200);
+    let released = &host.records[&("members".into(), "k".into())].0;
+    assert_eq!(released["budget_subject"], "legacy-budget");
+    assert_eq!(released["billing_pending"], json!([]));
+    assert_eq!(
+        host.call(Stage::Request, request(&[]), &[]).await["response"],
+        "passed"
+    );
+    assert_eq!(
+        host.call(Stage::Scheduling, json!(schedule_request()), &[])
+            .await["decision"],
+        "delegate_filtered"
     );
 }

@@ -73,10 +73,6 @@ pub(super) async fn authorize(
         .map_err(|_| 403u16)?
         .or(session("conversation_id").map_err(|_| 403u16)?)
         .map(str::to_owned);
-    let has_turn_state = original
-        .iter()
-        .chain(&head.headers)
-        .any(|h| h.name.eq_ignore_ascii_case("x-codex-turn-state"));
     if !head.settings.is_object() {
         return Err(503);
     }
@@ -87,7 +83,6 @@ pub(super) async fn authorize(
             client_key_id: head.client_key_id.clone(),
             account_group_ids: head.account_group_ids.clone(),
             session_id,
-            has_turn_state,
             created_at_ms: now,
         },
     );

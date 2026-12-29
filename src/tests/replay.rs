@@ -1,4 +1,4 @@
-use super::{context, decide, excluding, policies, prices, schedule_request};
+use super::{context, decide, excluding, policies, schedule_request};
 use crate::{
     domain::*,
     handlers::management::{self, Edit},
@@ -6,7 +6,6 @@ use crate::{
         self, Completion, DAY, View, WEEK,
         cycle::{Cycle, Sample, capacity, cycles},
     },
-    pricing::Matrix,
 };
 use gateway_plugin_sdk::{
     ErrorCode,
@@ -83,32 +82,26 @@ fn capacity_uses_weighted_history_and_idle_slides() {
 }
 
 #[tokio::test]
-async fn backup_continues_and_busy_primary_waits() {
+async fn session_keeps_pool_when_first_pool_recovers() {
     let store = policies().await;
     let cache = DecisionCache::default();
     cache.insert("r".into(), context());
     let mut req = schedule_request();
-    let backup = excluding(&["one", "three", "other"]);
-    assert_eq!(decide(&store, &cache, &req).await, backup);
+    let second = excluding(&["one", "three", "other"]);
+    assert_eq!(decide(&store, &cache, &req).await, second);
     assert_eq!(
         store
             .get::<serde_json::Value>("sessions", "k.p.s")
             .await
             .unwrap()
             .unwrap(),
-        json!({"pool_id":"b","is_backup":true})
+        json!({"pool_id":"b"})
     );
     req.candidates[0].quota_remaining_rank = Some(100);
     req.candidates[1].session_bound = true;
     req.request_id = "next".into();
-    cache.insert(
-        "next".into(),
-        RequestDecisionContext {
-            has_turn_state: true,
-            ..context()
-        },
-    );
-    assert_eq!(decide(&store, &cache, &req).await, backup);
+    cache.insert("next".into(), context());
+    assert_eq!(decide(&store, &cache, &req).await, second);
     req.candidates[1].session_bound = false;
     req.candidates[0].available = false;
     cache.insert(
@@ -156,18 +149,6 @@ async fn session_binding_is_scoped_by_member_and_provider() {
     let mut pool = super::pool("three");
     pool["provider_id"] = json!("q");
     store.save("pools", "c", &pool, Some(1)).await.unwrap();
-    let mut member = super::member();
-    member["provider_policies"]["q"] =
-        json!({"primary_pool_id":"c","is_owner":false,"share_percent":50,"backup_pools":[]});
-    store.save("members", "k", &member, Some(1)).await.unwrap();
-    let mut matrix = prices();
-    let mut price = matrix["rows"][0].clone();
-    price["provider_id"] = json!("q");
-    matrix["rows"].as_array_mut().unwrap().push(price);
-    store
-        .save("pricing", "matrix", &matrix, Some(1))
-        .await
-        .unwrap();
     request.provider = "q".into();
     request.request_id = "other".into();
     cache.insert("other".into(), context());
@@ -224,17 +205,17 @@ async fn invalid_fast_policies_fail_closed_and_cannot_be_saved() {
 }
 
 #[tokio::test]
-async fn member_write_requires_matching_primary_pool() {
+async fn member_write_validates_pool_allocations() {
     let store = policies().await;
-    let mut foreign = super::pool("other");
-    foreign["provider_id"] = json!("q");
-    store
-        .save("pools", "foreign", &foreign, None)
-        .await
-        .unwrap();
-    for id in ["missing", "foreign"] {
+    for allocations in [
+        json!([{"pool_id":"missing","share_percent":10}]),
+        json!([{"pool_id":"a","share_percent":10},{"pool_id":"a","share_percent":20}]),
+        json!([{"pool_id":"a","share_percent":-0.1}]),
+        json!([{"pool_id":"a","share_percent":100.1}]),
+        json!([{"pool_id":"a","share_percent":null}]),
+    ] {
         let mut value = super::member();
-        value["provider_policies"]["p"]["primary_pool_id"] = json!(id);
+        value["pool_allocations"] = allocations;
         let edit = Edit {
             id: "k".into(),
             version: 1,
@@ -251,21 +232,18 @@ async fn member_write_requires_matching_primary_pool() {
 }
 
 #[tokio::test]
-async fn price_and_pending_fail_closed_until_admin_release() {
+async fn unpriced_models_pass_but_pending_blocks_until_admin_release() {
     let store = policies().await;
     let cache = DecisionCache::default();
     cache.insert("r".into(), context());
     let mut req = schedule_request();
-    req.model = Some("missing".into());
-    assert_eq!(decide(&store, &cache, &req).await, Decision::Reject);
-    let matrix: Matrix = serde_json::from_value(prices()).unwrap();
-    let probes = matrix.rows[0].probes("default");
-    assert_eq!(probes.len(), 2);
-    for p in probes {
-        assert_eq!(json!(p.tokens)["image_input_tokens"], "0");
-        assert_eq!(json!(p.tokens)["image_output_tokens"], "0");
+    for model in ["gpt-image-2.6", "brand-new-model"] {
+        req.model = Some(model.into());
+        assert_eq!(
+            decide(&store, &cache, &req).await,
+            excluding(&["one", "three", "other"])
+        );
     }
-    req.model = Some("model".into());
     ledger::settle(&store, completed("unknown", None))
         .await
         .unwrap();
@@ -316,16 +294,9 @@ async fn independent_resets_weighted_balance_and_epoch_rotation() {
             .await
             .unwrap();
     }
-    let member = store
-        .get::<MemberPolicy>("members", "k")
-        .await
-        .unwrap()
-        .unwrap();
-    let (mut view, _) = View::load(&store, "k", "p", &member.provider_policies["p"], 9)
-        .await
-        .unwrap();
+    let (mut view, _) = View::load(&store, "k", "p", false, 9).await.unwrap();
     assert_eq!(
-        view.balance(&store, "a", &pool)
+        view.balance(&store, "a", &pool, 50.)
             .await
             .unwrap()
             .remaining_usd,
@@ -333,7 +304,7 @@ async fn independent_resets_weighted_balance_and_epoch_rotation() {
     );
     view.now = 10;
     assert_eq!(
-        view.balance(&store, "a", &pool)
+        view.balance(&store, "a", &pool, 50.)
             .await
             .unwrap()
             .remaining_usd,
@@ -341,7 +312,7 @@ async fn independent_resets_weighted_balance_and_epoch_rotation() {
     );
     pool.account_epochs.insert("other".into(), "2".into());
     assert_eq!(
-        view.balance(&store, "a", &pool)
+        view.balance(&store, "a", &pool, 50.)
             .await
             .unwrap()
             .remaining_usd,
@@ -350,69 +321,64 @@ async fn independent_resets_weighted_balance_and_epoch_rotation() {
 }
 
 #[tokio::test]
-async fn concurrent_holds_and_outside_window() {
+async fn concurrent_holds_and_rolling_window() {
     let store = policies().await;
-    let mut m = store
-        .get::<MemberPolicy>("members", "k")
-        .await
-        .unwrap()
-        .unwrap();
-    let p = m.provider_policies.get_mut("p").unwrap();
-    p.share_percent = 0.25;
-    p.outside_pool_rolling_7d_usd_limit = Some(2.);
     let pool = store.get::<Pool>("pools", "a").await.unwrap().unwrap();
-    let (mut a, rev) = View::load(&store, "k", "p", p, 1).await.unwrap();
-    let (mut b, rev2) = View::load(&store, "k", "p", p, 1).await.unwrap();
+    let (mut a, rev) = View::load(&store, "k", "p", false, 1).await.unwrap();
+    let (mut b, rev2) = View::load(&store, "k", "p", false, 1).await.unwrap();
     let (x, y) = tokio::join!(
-        a.reserve(&store, rev, "x", "a", &pool),
-        b.reserve(&store, rev2, "y", "a", &pool)
+        a.reserve(&store, rev, "x", "a", &pool, 0.25),
+        b.reserve(&store, rev2, "y", "a", &pool, 0.25)
     );
     assert!(x.unwrap());
     assert_eq!(y.unwrap_err().code, ErrorCode::Conflict);
-    let (mut fresh, v) = View::load(&store, "k", "p", p, 1).await.unwrap();
-    assert!(!fresh.reserve(&store, v, "z", "a", &pool).await.unwrap());
+    let (mut fresh, v) = View::load(&store, "k", "p", false, 1).await.unwrap();
+    assert!(
+        !fresh
+            .reserve(&store, v, "z", "a", &pool, 0.25)
+            .await
+            .unwrap()
+    );
     ledger::release(&store, None, 400_000).await.unwrap();
+    let mut rolling = store.get::<Pool>("pools", "b").await.unwrap().unwrap();
+    rolling.metering_mode = MeteringMode::UsdRolling7d;
     ledger::settle(
         &store,
         Completion {
             account: "two",
-            ..completed("outside", Some(2.))
+            ..completed("pro", Some(2.))
         },
     )
     .await
     .unwrap();
-    let (view, _) = View::load(&store, "k", "p", p, WEEK + 1).await.unwrap();
+    ledger::settle(&store, completed("plus", Some(4.)))
+        .await
+        .unwrap();
+    let (view, _) = View::load(&store, "k", "p", false, WEEK + 1).await.unwrap();
     assert!(view.holds.is_empty());
+    let plus = view.balance(&store, "a", &pool, 50.).await.unwrap();
+    let pro = view.balance(&store, "b", &rolling, 25.).await.unwrap();
     assert_eq!(
-        view.balance(&store, "a", &pool)
-            .await
-            .unwrap()
-            .outside_remaining_usd,
-        Some(0.)
+        (plus.allocated_usd, plus.consumed_usd, plus.remaining_usd),
+        (Some(50.), 4., Some(46.))
     );
-    let (view, _) = View::load(&store, "k", "p", p, WEEK + 2).await.unwrap();
     assert_eq!(
-        view.balance(&store, "a", &pool)
+        (pro.allocated_usd, pro.consumed_usd, pro.remaining_usd),
+        (Some(25.), 2., Some(23.))
+    );
+    let (view, _) = View::load(&store, "k", "p", false, WEEK + 2).await.unwrap();
+    assert_eq!(
+        view.balance(&store, "b", &rolling, 25.)
             .await
             .unwrap()
-            .outside_remaining_usd,
-        Some(2.)
+            .consumed_usd,
+        0.
     );
 }
 
 #[tokio::test]
-async fn share_guard_and_outside_ceiling_block_borrowing() {
+async fn insufficient_reserve_advances_to_next_pool() {
     let store = policies().await;
-    let mut m = store
-        .get::<MemberPolicy>("members", "k")
-        .await
-        .unwrap()
-        .unwrap();
-    m.provider_policies
-        .get_mut("p")
-        .unwrap()
-        .outside_pool_rolling_7d_usd_limit = Some(1.);
-    store.save("members", "k", &m, Some(1)).await.unwrap();
     let cache = DecisionCache::default();
     cache.insert(
         "r".into(),
@@ -443,7 +409,7 @@ async fn share_guard_and_outside_ceiling_block_borrowing() {
         &store,
         Completion {
             account: "two",
-            ..completed("backup", Some(1.))
+            ..completed("pro", Some(25.))
         },
     )
     .await
@@ -452,17 +418,52 @@ async fn share_guard_and_outside_ceiling_block_borrowing() {
         crate::handlers::scheduler::schedule(&store, &cache, &req, 3)
             .await
             .unwrap(),
-        Decision::Reject
+        excluding(&["one", "two", "other"])
     );
-    let (view, _) = View::load(&store, "k", "p", &m.provider_policies["p"], WEEK)
-        .await
-        .unwrap();
+    let (view, _) = View::load(&store, "k", "p", false, WEEK).await.unwrap();
     let pool = store.get::<Pool>("pools", "a").await.unwrap().unwrap();
     assert_eq!(
-        view.balance(&store, "a", &pool)
+        view.balance(&store, "a", &pool, 50.)
             .await
             .unwrap()
             .remaining_usd,
         Some(50.)
     );
+}
+
+#[tokio::test]
+async fn owner_and_unlimited_ignore_zero_share_but_record_costs() {
+    for owner in [true, false] {
+        let store = policies().await;
+        let mut member = super::member();
+        member["is_owner"] = json!(owner);
+        member["pool_allocations"] = json!([{"pool_id":"b","share_percent":0}]);
+        store.save("members", "k", &member, Some(1)).await.unwrap();
+        let mut pool = store.get::<Pool>("pools", "b").await.unwrap().unwrap();
+        if !owner {
+            pool.metering_mode = MeteringMode::Unlimited;
+            store.save("pools", "b", &pool, Some(1)).await.unwrap();
+        }
+        let cache = DecisionCache::default();
+        cache.insert("r".into(), context());
+        assert_eq!(
+            decide(&store, &cache, &schedule_request()).await,
+            excluding(&["one", "three", "other"])
+        );
+        ledger::settle(
+            &store,
+            Completion {
+                account: "two",
+                ..completed("r", Some(7.))
+            },
+        )
+        .await
+        .unwrap();
+        ledger::release(&store, Some("r"), 3).await.unwrap();
+        let (view, _) = View::load(&store, "k", "p", owner, 3).await.unwrap();
+        let balance = view.balance(&store, "b", &pool, 0.).await.unwrap();
+        assert_eq!(balance.consumed_usd, 7.);
+        assert_eq!(balance.allocated_usd, owner.then_some(100.));
+        assert_eq!(balance.remaining_usd, owner.then_some(93.));
+    }
 }

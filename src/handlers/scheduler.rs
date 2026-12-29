@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Binding {
     pool_id: String,
-    is_backup: bool,
 }
 
 async fn bind(
@@ -49,16 +48,9 @@ async fn conflicting_session_creation_accepts_only_same_binding() {
     let store = crate::domain::MemoryStore::default();
     for (id, ok) in [("one", true), ("one", true), ("two", false)] {
         assert_eq!(
-            bind(
-                &store,
-                "session",
-                Binding {
-                    pool_id: id.into(),
-                    is_backup: true
-                }
-            )
-            .await
-            .unwrap(),
+            bind(&store, "session", Binding { pool_id: id.into() })
+                .await
+                .unwrap(),
             ok
         );
     }
@@ -80,74 +72,25 @@ pub async fn schedule(
     else {
         return Ok(Decision::Reject);
     };
-    let Some(policy) = member.provider_policies.get(&request.provider) else {
-        return Ok(Decision::Reject);
-    };
     if member
         .billing_pending
         .iter()
         .any(|h| ctx.account_group_ids.contains(&h.pool_id))
-        || !crate::pricing::permits(
-            store,
-            &request.provider,
-            request.model.as_deref(),
-            &member.fast_policy,
-            now,
-        )
-        .await?
     {
         return Ok(Decision::Reject);
     }
-    let Some(primary) = store
-        .get::<Pool>("pools", &policy.primary_pool_id)
-        .await?
-        .filter(|p| p.provider_id == request.provider)
-    else {
-        return Ok(Decision::Reject);
-    };
-    let mut backups = Vec::new();
-    for grant in &policy.backup_pools {
-        if ctx.account_group_ids.contains(&grant.pool_id)
-            && let Some(pool) = store.get::<Pool>("pools", &grant.pool_id).await?
-            && pool.provider_id == request.provider
-            && pool.allow_backup_lend
-        {
-            backups.push((&grant.pool_id, pool));
-        }
-    }
     let candidates = &request.candidates;
-    let mut old = ctx.has_turn_state || candidates.iter().any(bound);
-    let mut history = None;
-    let session_key = if let Some(session) = &ctx.session_id {
-        let session_key = format!("{}.{}.{}", ctx.client_key_id, request.provider, session);
-        history = store.get::<Binding>("sessions", &session_key).await?;
-        let affinity = store.affinity(&request.provider, session).await?;
-        if let Some(binding) = &history {
-            let target = if binding.is_backup {
-                backups
-                    .iter()
-                    .find(|(id, _)| **id == binding.pool_id)
-                    .map(|(_, p)| p)
-            } else {
-                (binding.pool_id == policy.primary_pool_id).then_some(&primary)
-            };
-            if target.is_none_or(|p| {
-                affinity
-                    .as_ref()
-                    .is_some_and(|a| !p.account_epochs.contains_key(a))
-                    || candidates
-                        .iter()
-                        .any(|c| bound(c) && !p.account_epochs.contains_key(&c.account_id))
-            }) {
-                return Ok(Decision::Reject);
-            }
-        }
-        old |= affinity.is_some_and(|id| {
-            !backups
-                .iter()
-                .any(|(_, p)| p.account_epochs.contains_key(&id))
-        });
-        Some(session_key)
+    let session_key = ctx
+        .session_id
+        .as_ref()
+        .map(|session| format!("{}.{}.{}", ctx.client_key_id, request.provider, session));
+    let history = if let Some(key) = &session_key {
+        store.get::<Binding>("sessions", key).await?
+    } else {
+        None
+    };
+    let affinity = if let (Some(_), Some(session)) = (&history, &ctx.session_id) {
+        store.affinity(&request.provider, session).await?
     } else {
         None
     };
@@ -155,28 +98,46 @@ pub async fn schedule(
         pool.account_epochs.contains_key(&c.account_id) && c.quota_remaining_rank != Some(0)
     };
     let mut selected = None;
+    let is_owner = member.effective_is_owner();
     let load =
-        || crate::ledger::View::load(store, &ctx.client_key_id, &request.provider, policy, now);
+        || crate::ledger::View::load(store, &ctx.client_key_id, &request.provider, is_owner, now);
     let (mut view, mut revision) = load().await?;
     view.holds.remove(&request.request_id);
-    'pools: for (id, pool, backup) in std::iter::once((&policy.primary_pool_id, &primary, false))
-        .chain(backups.iter().map(|(id, p)| (*id, p, true)))
-    {
-        if !ctx.account_group_ids.contains(id)
-            || history
-                .as_ref()
-                .map_or(backup && old, |b| b.pool_id != *id || b.is_backup != backup)
-            || !candidates.iter().any(|c| eligible(pool, c))
+    'pools: for allocation in member.effective_allocations() {
+        let id = allocation.pool_id;
+        if !ctx.account_group_ids.contains(&id) || history.as_ref().is_some_and(|b| b.pool_id != id)
         {
             continue;
         }
+        let Some(pool) = store.get::<Pool>("pools", &id).await? else {
+            continue;
+        };
+        if pool.provider_id != request.provider || !candidates.iter().any(|c| eligible(&pool, c)) {
+            continue;
+        }
+        if history.is_some()
+            && (affinity
+                .as_ref()
+                .is_some_and(|a| !pool.account_epochs.contains_key(a))
+                || candidates
+                    .iter()
+                    .any(|c| bound(c) && !pool.account_epochs.contains_key(&c.account_id)))
+        {
+            return Ok(Decision::Reject);
+        }
         for attempt in 1..=3 {
             match view
-                .reserve(store, revision, &request.request_id, id, pool)
+                .reserve(
+                    store,
+                    revision,
+                    &request.request_id,
+                    &id,
+                    &pool,
+                    allocation.share_percent,
+                )
                 .await
             {
                 Ok(true) => break,
-                Ok(false) if attempt > 1 => return Ok(Decision::Reject),
                 Ok(false) => continue 'pools,
                 Err(e) if e.code == gateway_plugin_sdk::ErrorCode::Conflict => {
                     if attempt == 3 {
@@ -190,15 +151,7 @@ pub async fn schedule(
         }
         if let Some(session) = &session_key
             && history.is_none()
-            && !bind(
-                store,
-                session,
-                Binding {
-                    pool_id: id.clone(),
-                    is_backup: backup,
-                },
-            )
-            .await?
+            && !bind(store, session, Binding { pool_id: id }).await?
         {
             crate::ledger::release(store, Some(&request.request_id), now).await?;
             return Ok(Decision::Reject);
@@ -211,7 +164,7 @@ pub async fn schedule(
     };
     let exclude_account_ids: Vec<_> = candidates
         .iter()
-        .filter(|c| !eligible(pool, c))
+        .filter(|c| !eligible(&pool, c))
         .map(|c| c.account_id.clone())
         .collect();
     if exclude_account_ids.len() == candidates.len() {

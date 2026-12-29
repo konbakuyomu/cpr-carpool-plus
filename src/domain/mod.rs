@@ -45,7 +45,9 @@ pub struct Pool {
     pub display_name: String,
     pub metering_mode: MeteringMode,
     pub pool_topology: PoolTopology,
+    #[serde(default)]
     pub selection_hint: Option<String>,
+    #[serde(default)]
     pub allow_backup_lend: bool,
     pub provider_id: String,
     pub default_account_prior_usd: f64,
@@ -53,31 +55,64 @@ pub struct Pool {
     pub version: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct PoolAllocation {
+    pub pool_id: String,
+    pub share_percent: f64,
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct MemberPolicy {
     pub display_name: String,
     pub enabled: bool,
-    pub provider_policies: BTreeMap<String, ProviderMemberPolicy>,
+    #[serde(default)]
+    pub is_owner: bool,
+    #[serde(default)]
+    pub pool_allocations: Vec<PoolAllocation>,
     pub fast_policy: FastPolicy,
     pub line_grants: BTreeMap<String, LineGrant>,
+    #[serde(default)]
     pub billing_pending: Vec<PendingBillingHold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_subject: Option<String>,
     pub version: u64,
+    #[serde(default, skip_serializing)]
+    provider_policies: BTreeMap<String, LegacyProviderMemberPolicy>,
 }
 
-#[derive(Deserialize, Serialize)]
-pub struct ProviderMemberPolicy {
-    pub primary_pool_id: String,
-    pub share_percent: f64,
-    pub is_owner: bool,
-    pub temporary_relax_until_ms: Option<i64>,
-    pub backup_pools: Vec<BackupPoolGrant>,
-    pub outside_pool_rolling_7d_usd_limit: Option<f64>,
+#[derive(Deserialize)]
+struct LegacyProviderMemberPolicy {
+    primary_pool_id: String,
+    share_percent: f64,
+    #[serde(default)]
+    is_owner: bool,
 }
 
-#[derive(Deserialize, Serialize)]
-pub struct BackupPoolGrant {
-    pub pool_id: String,
+impl MemberPolicy {
+    pub fn effective_is_owner(&self) -> bool {
+        self.is_owner || self.provider_policies.values().any(|p| p.is_owner)
+    }
+
+    pub fn effective_allocations(&self) -> Vec<PoolAllocation> {
+        if !self.pool_allocations.is_empty() {
+            return self.pool_allocations.clone();
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        self.provider_policies
+            .values()
+            .filter(|p| seen.insert(&p.primary_pool_id))
+            .map(|p| PoolAllocation {
+                pool_id: p.primary_pool_id.clone(),
+                share_percent: p.share_percent,
+            })
+            .collect()
+    }
+
+    pub fn normalize(&mut self) {
+        self.is_owner = self.effective_is_owner();
+        self.pool_allocations = self.effective_allocations();
+        self.provider_policies.clear();
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -173,7 +208,6 @@ pub struct RequestDecisionContext {
     pub client_key_id: String,
     pub account_group_ids: Vec<String>,
     pub session_id: Option<String>,
-    pub has_turn_state: bool,
     pub created_at_ms: i64,
 }
 

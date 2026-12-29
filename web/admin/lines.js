@@ -2,13 +2,9 @@ function grantFields(parent, title, grant) {
   const line = row(parent)
   const enabled = field(line, title, grant?.enabled, 'checkbox')
   const end = field(line, '到期', local(grant?.expires_at_ms), 'datetime-local')
-  end.onchange = () => { enabled.checked = true }
-  for (const days of [7,30]) btn(line, '+' + days + '天', () => {
-    end.value = local(Math.max(Date.now(), timestamp(end)) + days * day)
-    enabled.checked = true
-  })
-  btn(line, '长期有效', () => { end.value = ''; enabled.checked = true })
-  btn(line, '停用', () => { enabled.checked = false })
+  el(line, 'small', '留空为长期有效')
+  enabled.onchange = () => { end.disabled = !enabled.checked }
+  enabled.onchange()
   return () => ({enabled: enabled.checked, expires_at_ms: timestamp(end)})
 }
 
@@ -17,7 +13,7 @@ function grantButton(parent, id, key, withName) {
   const name = data.lines.lines[key].display_name
   const grant = m.line_grants[key]
   const end = grant?.expires_at_ms
-  const status = !grant?.enabled ? '未开通' : end == null ? '长期有效' :
+  const status = !grant?.enabled ? '未开通' : end == null ? '已开通' :
     end <= Date.now() ? '已到期' : '剩 ' + Math.ceil((end - Date.now()) / day) + ' 天'
   const tone = !grant?.enabled ? '' : end == null ? 'good' : 'warn'
   const button = btn(parent, (withName ? name + ' · ' : '') + status, () => {
@@ -38,8 +34,11 @@ function lineEditor(id) {
   modal(id ? '编辑线路' : '新增线路', form => {
     const name = field(form, '线路名称', line.display_name)
     name.required = true
-    const key = id ? null : field(form, '线路代号（与入口配置一致）', '')
-    if (key) key.required = true
+    const key = id ? null : field(form, '线路代号', '')
+    if (key) {
+      key.required = true
+      el(form, 'small', '代号须与入口 Caddy 的 X-Fleet-Line 一致')
+    }
     const flags = row(form)
     const enabled = field(flags, '启用', line.enabled ?? true, 'checkbox')
     const maintenance = field(flags, '维护中', line.maintenance, 'checkbox')

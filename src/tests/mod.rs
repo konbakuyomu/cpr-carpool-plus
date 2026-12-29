@@ -47,8 +47,9 @@ fn manifest_and_builder() {
 fn member() -> Value {
     json!({
         "enabled":true, "display_name":"test", "version":1, "billing_pending":[],
-        "provider_policies":{"p":{"primary_pool_id":"a", "share_percent":50, "is_owner":false,
-            "backup_pools":[{"pool_id":"b"},{"pool_id":"c"}]}},
+        "is_owner":false, "pool_allocations":[
+            {"pool_id":"a","share_percent":50},{"pool_id":"b","share_percent":25},
+            {"pool_id":"c","share_percent":10}],
         "fast_policy":{"allowed":false,"mode":"disabled"},
         "line_grants":{"route":{"enabled":true}}
     })
@@ -62,10 +63,6 @@ fn pool(account: &str) -> Value {
     json!({"version":1, "provider_id":"p", "account_epochs":{(account):"epoch"},
         "metering_mode":"quota_percent","pool_topology":"weighted_multi",
         "default_account_prior_usd":100,"allow_backup_lend":true})
-}
-
-fn prices() -> Value {
-    json!({"version":1,"rows":[{"provider_id":"p","upstream_model":"model","allowed_service_tiers":["default","priority"],"covered":["default","priority"],"price_version":1,"long_context_supported":true}]})
 }
 
 fn schedule_request() -> AccountScheduleRequest {
@@ -87,7 +84,6 @@ fn context() -> RequestDecisionContext {
         client_key_id: "k".into(),
         account_group_ids: vec!["a".into(), "b".into(), "c".into()],
         session_id: Some("s".into()),
-        has_turn_state: false,
         created_at_ms: 0,
     }
 }
@@ -96,7 +92,6 @@ async fn policies() -> MemoryStore {
     let store = MemoryStore::default();
     for (namespace, key, value) in [
         ("members", "k", member()),
-        ("pricing", "matrix", prices()),
         ("lines", "registry", lines()),
         ("pools", "a", pool("one")),
         ("pools", "b", pool("two")),
@@ -183,35 +178,6 @@ async fn reservation_reloads_after_first_write_conflict() {
 }
 
 #[tokio::test]
-async fn default_only_model_respects_effective_fast_mode() {
-    let store = MemoryStore::default();
-    let mut matrix = prices();
-    matrix["rows"][0]["allowed_service_tiers"] = json!(["default"]);
-    matrix["rows"][0]["covered"] = json!(["default"]);
-    store
-        .save("pricing", "matrix", &matrix, None)
-        .await
-        .unwrap();
-    for (mode, expected) in [
-        (FastMode::Default, true),
-        (FastMode::Disabled, true),
-        (FastMode::Enabled, false),
-    ] {
-        let fast = FastPolicy {
-            allowed: !matches!(mode, FastMode::Disabled),
-            mode,
-            until_ms: None,
-        };
-        assert_eq!(
-            crate::pricing::permits(&store, "p", Some("model"), &fast, 1)
-                .await
-                .unwrap(),
-            expected
-        );
-    }
-}
-
-#[tokio::test]
 async fn missing_expired_and_evicted_requests_reject() {
     let store = policies().await;
     let cache = DecisionCache::default();
@@ -238,7 +204,7 @@ async fn missing_expired_and_evicted_requests_reject() {
 }
 
 #[tokio::test]
-async fn primary_then_ordered_backups_and_dynamic_accounts() {
+async fn ordered_pools_and_dynamic_accounts() {
     let store = policies().await;
     let cache = DecisionCache::default();
     cache.insert(
@@ -249,15 +215,15 @@ async fn primary_then_ordered_backups_and_dynamic_accounts() {
         },
     );
     let mut request = schedule_request();
-    let primary = excluding(&["two", "three", "other"]);
-    let first_backup = excluding(&["one", "three", "other"]);
-    assert_eq!(decide(&store, &cache, &request).await, first_backup);
+    let first = excluding(&["two", "three", "other"]);
+    let second = excluding(&["one", "three", "other"]);
+    assert_eq!(decide(&store, &cache, &request).await, second);
     request.candidates[0].quota_remaining_rank = Some(20);
-    assert_eq!(decide(&store, &cache, &request).await, primary);
+    assert_eq!(decide(&store, &cache, &request).await, first);
     request.candidates[0].available = false;
-    assert_eq!(decide(&store, &cache, &request).await, primary);
+    assert_eq!(decide(&store, &cache, &request).await, first);
     request.candidates[0].quota_remaining_rank = Some(0);
-    assert_eq!(decide(&store, &cache, &request).await, first_backup);
+    assert_eq!(decide(&store, &cache, &request).await, second);
     let mut updated = pool("other");
     store
         .put(StatePutRequest {
@@ -272,7 +238,7 @@ async fn primary_then_ordered_backups_and_dynamic_accounts() {
         decide(&store, &cache, &request).await,
         excluding(&["one", "two", "three"])
     );
-    updated["allow_backup_lend"] = json!(false);
+    updated["provider_id"] = json!("q");
     store
         .put(StatePutRequest {
             namespace: "pools".into(),
@@ -294,35 +260,33 @@ async fn primary_then_ordered_backups_and_dynamic_accounts() {
             ..context()
         },
     );
-    assert_eq!(decide(&store, &cache, &request).await, primary);
+    assert_eq!(decide(&store, &cache, &request).await, first);
     request.provider = "unassigned".into();
     assert_eq!(decide(&store, &cache, &request).await, Decision::Reject);
 }
 
 #[tokio::test]
-async fn turn_state_binding_roles_affinity_and_history_block_borrowing() {
+async fn historical_binding_requires_current_groups_membership_and_consistent_accounts() {
     let mut store = policies().await;
+    store
+        .save(
+            "sessions",
+            "k.p.s",
+            &json!({"pool_id":"b","is_backup":true}),
+            None,
+        )
+        .await
+        .unwrap();
     let cache = DecisionCache::default();
+    cache.insert("r".into(), context());
     let mut request = schedule_request();
-    request.candidates[0].available = false;
     request.candidates[0].quota_remaining_rank = Some(10);
-    let primary = excluding(&["two", "three", "other"]);
-    cache.insert(
-        "r".into(),
-        RequestDecisionContext {
-            has_turn_state: true,
-            session_id: None,
-            ..context()
-        },
-    );
-    assert_eq!(decide(&store, &cache, &request).await, primary);
-    cache.insert(
-        "r".into(),
-        RequestDecisionContext {
-            session_id: None,
-            ..context()
-        },
-    );
+    let second = excluding(&["one", "three", "other"]);
+    store.affinity = Some("two".into());
+    assert_eq!(decide(&store, &cache, &request).await, second);
+    store.affinity = Some("one".into());
+    assert_eq!(decide(&store, &cache, &request).await, Decision::Reject);
+    store.affinity = None;
     for (bound, role) in [
         (true, Role::Ordinary),
         (false, Role::FollowOnly),
@@ -330,15 +294,27 @@ async fn turn_state_binding_roles_affinity_and_history_block_borrowing() {
     ] {
         request.candidates[0].session_bound = bound;
         request.candidates[0].role = role;
-        assert_eq!(decide(&store, &cache, &request).await, primary);
+        assert_eq!(decide(&store, &cache, &request).await, Decision::Reject);
     }
     request.candidates[0].role = Role::Ordinary;
+    request.candidates[1].quota_remaining_rank = Some(0);
+    assert_eq!(decide(&store, &cache, &request).await, Decision::Reject);
+    request.candidates[1].quota_remaining_rank = Some(1);
+    cache.insert(
+        "r".into(),
+        RequestDecisionContext {
+            account_group_ids: vec!["a".into()],
+            ..context()
+        },
+    );
+    assert_eq!(decide(&store, &cache, &request).await, Decision::Reject);
     cache.insert("r".into(), context());
-    store.affinity = Some("one".into());
-    assert_eq!(decide(&store, &cache, &request).await, primary);
-    store.affinity = None;
-    assert_eq!(decide(&store, &cache, &request).await, primary);
-    request.candidates.remove(0);
+    let mut changed = member();
+    changed["pool_allocations"]
+        .as_array_mut()
+        .unwrap()
+        .remove(1);
+    store.save("members", "k", &changed, Some(1)).await.unwrap();
     assert_eq!(decide(&store, &cache, &request).await, Decision::Reject);
 }
 

@@ -2,10 +2,9 @@ const bridge = window.codexProxyPlugin
 const $ = selector => document.querySelector(selector)
 const panel = $('#panel')
 const entries = Object.entries
-const state = { tab: 0, expanded: null, memberSearch: '', priceSearch: '', allPrices: false }
+const state = { tab: 0, expanded: null, memberSearch: '' }
 let data = {}
-const hour = 3600000
-const day = 24 * hour
+const day = 86400000
 const date = ms => new Date(ms).toLocaleString()
 const usd = value => value == null ? '不限' : '$' + value.toFixed(2)
 const pct = value => value == null ? '—' : Number(value.toFixed(2)) + '%'
@@ -29,9 +28,9 @@ async function api(name, edit) {
     req.body = new TextEncoder().encode(JSON.stringify(edit)).buffer
   }
   const res = await bridge.request(req)
-  if (res.status === 409) throw Error('版本冲突，请刷新后重新编辑。')
-  if (res.status !== 200) throw Error('请求失败（' + res.status + '）')
-  return JSON.parse(new TextDecoder().decode(res.body))
+  const raw = new TextDecoder().decode(res.body)
+  if (res.status !== 200) throw Error(raw || 'HTTP ' + res.status)
+  return JSON.parse(raw)
 }
 function save(name, id, value) {
   return api(name, {id, version: value.version ?? 0, value})
@@ -62,12 +61,11 @@ function showError(parent, err) {
   out.className = 'error'
   out.textContent = err.message
 }
-function bar(parent, value, label, danger = false) {
-  const meter = el(parent, 'div', null, 'meter')
-  el(meter, 'small', label)
-  const track = el(meter, 'div', null, 'track')
-  const fill = el(track, 'div', null, danger ? 'bad' : '')
-  requestAnimationFrame(() => { fill.style.width = Math.min(100, Math.max(0, value)) + '%' })
+function bar(parent, value, label, tone = '') {
+  el(parent, 'div', label, 'num ' + tone)
+  const meter = el(parent, 'div', null, 'meter ' + tone)
+  const fill = el(meter, 'span')
+  requestAnimationFrame(() => { fill.style.setProperty('--p', Math.min(100, Math.max(0, value)) + '%') })
 }
 function field(parent, title, value, type = 'text') {
   const label = el(parent, 'label', title)
@@ -82,11 +80,6 @@ function field(parent, title, value, type = 'text') {
   if (type === 'number' || type === 'datetime-local') input.step = 'any'
   if (type === 'number') input.min = '0'
   return input
-}
-function advanced(parent) {
-  const details = el(parent, 'details')
-  el(details, 'summary', '高级选项')
-  return details
 }
 function grid(parent, heads) {
   const table = el(el(parent, 'div', null, 'scroll'), 'table')
@@ -109,6 +102,7 @@ function actions(form, title, submit, cancel) {
     } catch (err) { showError(form, err) }
     finally { b.disabled = false }
   }
+  return footer
 }
 function modal(title, build, label = '保存') {
   const dialog = $('dialog')
@@ -116,6 +110,11 @@ function modal(title, build, label = '保存') {
   form.replaceChildren()
   el(form, 'h2', title)
   const submit = build(form)
-  actions(form, label, submit, () => dialog.close())
+  if (submit) actions(form, label, submit, () => dialog.close())
+  else {
+    form.onsubmit = null
+    el(form, 'p').setAttribute('role', 'alert')
+    btn(row(form), '关闭', () => dialog.close())
+  }
   dialog.showModal()
 }
