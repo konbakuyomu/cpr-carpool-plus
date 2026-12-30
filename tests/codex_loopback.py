@@ -43,19 +43,30 @@ def mock_events(i,name,arguments):
     resp={"id":f"resp_{i}", "status":"in_progress","output":[]}
     yield {"type":typ+"created","response":copy.deepcopy(resp)}
     if name:
+        reasoning={"type":"reasoning","id":f"reason_{i}","summary":[],"status":"in_progress"}
+        yield {"type":typ+"output_item.added","output_index":0,"item":reasoning.copy()}
+        part={"output_index":0,"summary_index":0,"item_id":reasoning["id"]}
+        summary={"type":"summary_text","text":"Fixture"}
+        yield {**part,"type":typ+"reasoning_summary_part.added","part":{"type":"summary_text","text":""}}
+        yield {**part,"type":typ+"reasoning_summary_text.delta","delta":"Fixture"}
+        yield {**part,"type":typ+"reasoning_summary_text.done","text":"Fixture"}
+        yield {**part,"type":typ+"reasoning_summary_part.done","part":summary}
+        reasoning.update(summary=[summary],status="completed")
+        yield {"type":typ+"output_item.done","output_index":0,"item":reasoning}
+    if name:
         args=json.dumps(arguments,ensure_ascii=False)
         item={"type":"function_call","id":f"fc_{i}","name":name,"call_id":f"call_{i}","arguments":"","status":"in_progress"}
-        yield {"type":typ+"output_item.added","output_index":0,"item":item.copy()}
+        yield {"type":typ+"output_item.added","output_index":1,"item":item.copy()}
         for part in [args[:9],args[9:17],args[17:]]:
             if part:
-                yield {"type":typ+"function_call_arguments.delta","output_index":0,"item_id":item["id"],"delta":part}
-        yield {"type":typ+"function_call_arguments.done","output_index":0,"item_id":item["id"],"arguments":args}
+                yield {"type":typ+"function_call_arguments.delta","output_index":1,"item_id":item["id"],"delta":part}
+        yield {"type":typ+"function_call_arguments.done","output_index":1,"item_id":item["id"],"arguments":args}
         item.update(arguments=args,status="completed")
     else:
         item={"type":"message","role":"assistant","id":"msg_final","status":"completed",
               "content":[{"type":"output_text","text":"verified "+TOKEN}]}
-    yield {"type":typ+"output_item.done","output_index":0,"item":item}
-    resp.update(status="completed",output=[item],usage={"input_tokens":1,"output_tokens":1,"total_tokens":2})
+    yield {"type":typ+"output_item.done","output_index":1 if name else 0,"item":item}
+    resp.update(status="completed",output=[reasoning,item] if name else [item],usage={"input_tokens":1,"output_tokens":1,"total_tokens":2})
     yield {"type":typ+"completed","response":resp}
 
 def exercise(opts,rows,model,route,ws):
@@ -111,6 +122,8 @@ def exercise(opts,rows,model,route,ws):
             else:
                 event=convert(adapter,{"sse":"event: "+e["type"]+"\ndata: "+json.dumps(e)+"\n\n"})
                 if event: result.append(json.loads(event.split("data: ",1)[1]))
+        for event in result:
+            if "summary_index" in event:assert event.get("content_index")==event["summary_index"]
         return result
 
     class Handler(http.server.BaseHTTPRequestHandler):

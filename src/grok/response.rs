@@ -29,6 +29,18 @@ fn decode(input: &str, tool: &Tool) -> Result<Value> {
         _ => Err("上游工具参数不符合声明"),
     }
 }
+
+// CPR 3.70 tracks both text and reasoning parts by (output_index, content_index)
+// once any frame has changed. xAI numbers reasoning summaries with summary_index.
+fn summary_event(kind: &str) -> bool {
+    matches!(
+        kind,
+        "response.reasoning_summary_part.added"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary_text.done"
+            | "response.reasoning_summary_part.done"
+    )
+}
 impl Decoder {
     pub fn active(&self) -> bool {
         !self.names.is_empty()
@@ -84,6 +96,13 @@ impl Decoder {
     /// string is delivered as one delta, preserving escapes across chunk splits.
     pub fn event(&mut self, event: &mut Value) -> Result<bool> {
         match event["type"].as_str() {
+            Some(kind) if self.active() && summary_event(kind) => {
+                if event.get("content_index").is_none()
+                    && let Some(index) = event["summary_index"].as_u64()
+                {
+                    event["content_index"] = index.into();
+                }
+            }
             Some("response.output_item.added" | "response.output_item.done") => {
                 let added = event["type"] == "response.output_item.added";
                 let Some(tool) = self.restore(&mut event["item"], added, false)? else {
@@ -241,7 +260,8 @@ impl Decoder {
                     | "response.function_call_arguments.delta"
                     | "response.function_call_arguments.done"
             )
-        ) && !event["response"]["output"].is_array()
+        ) && !event["type"].as_str().is_some_and(summary_event)
+            && !event["response"]["output"].is_array()
             && !event["output"].is_array()
         {
             return Ok(Some(bytes.to_vec()));

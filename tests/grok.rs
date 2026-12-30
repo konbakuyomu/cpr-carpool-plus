@@ -174,3 +174,38 @@ fn event_only_sse_and_incomplete_terminal_preserve_identity_and_usage() {
     assert_eq!(end["response"]["output"][0]["input"], "");
     assert_eq!(end["response"]["usage"]["total_tokens"], 17);
 }
+
+#[test]
+fn cpr_delivery_requires_content_indices_for_xai_reasoning_summaries() {
+    for sse in [false, true] {
+        let mut d = adapt(&mut json!({"tools":[patch(),search()]})).unwrap();
+        for kind in [
+            "response.reasoning_summary_part.added",
+            "response.reasoning_summary_text.delta",
+            "response.reasoning_summary_text.done",
+            "response.reasoning_summary_part.done",
+        ] {
+            for existing in [None, Some(4)] {
+                let mut event = json!({"type":kind,"item_id":"reasoning","output_index":2,"summary_index":1,"sequence_number":22});
+                if let Some(i) = existing {
+                    event["content_index"] = i.into();
+                }
+                let wire = if sse {
+                    format!("event: {kind}\ndata: {event}\n\n")
+                } else {
+                    event.to_string()
+                };
+                let bytes = d.wire(wire.as_bytes(), sse).unwrap().unwrap();
+                let text = std::str::from_utf8(&bytes).unwrap();
+                let data = if sse {
+                    text.split_once("data: ").unwrap().1.trim()
+                } else {
+                    text
+                };
+                let parsed: Value = serde_json::from_str(data).unwrap();
+                event["content_index"] = existing.unwrap_or(1).into();
+                assert_eq!(parsed, event);
+            }
+        }
+    }
+}
