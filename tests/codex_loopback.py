@@ -51,7 +51,7 @@ def mock_events(i,name,arguments):
         yield {**part,"type":typ+"reasoning_summary_text.delta","delta":"Fixture"}
         yield {**part,"type":typ+"reasoning_summary_text.done","text":"Fixture"}
         yield {**part,"type":typ+"reasoning_summary_part.done","part":summary}
-        reasoning.update(summary=[summary],status="completed")
+        reasoning.update(summary=[summary],status="completed",encrypted_content="opaque")
         yield {"type":typ+"output_item.done","output_index":0,"item":reasoning}
     if name:
         args=json.dumps(arguments,ensure_ascii=False)
@@ -77,12 +77,18 @@ def exercise(opts,rows,model,route,ws):
     file.write_text("red\n",encoding="utf8")
     adapter=child([opts.wire],work)
     hits,requests,errors,calls=[],[],[],[]
+    replayed=set()
     grok=model in MODELS
     def simulate(raw):
         if raw.get("generate") is False:
             return [{"type":"response.created","response":{"id":"warmup"}},
                     {"type":"response.completed","response":{"id":"warmup","output":[]}}]
         i=len(requests)
+        if grok and ws and opts.replay_history and i in (2,4) and i not in replayed:
+            assert raw.get("previous_response_id") and file.read_text().strip()=="green"
+            replayed.add(i)
+            return [{"type":"error","status":400,"error":{"type":"invalid_request_error",
+                "code":"previous_response_not_found","message":"Previous response was not found. Retrying the full request."}}]
         defs=raw.get("tools") or [t for item in raw["input"] if item.get("type")=="additional_tools" for t in item["tools"]]
         requests.append({"wire":"ws" if ws else "sse","types":[t["type"] for t in defs],
                          "parallel":raw.get("parallel_tool_calls"),"effort":raw.get("reasoning",{}).get("effort"),
@@ -97,6 +103,19 @@ def exercise(opts,rows,model,route,ws):
             assert "reasoning.encrypted_content" in raw["include"]
         names=[t.get("name","") for t in body.get("tools",[])]
         if grok:
+            reasoning=[v for v in raw["input"] if v.get("type")=="reasoning"]
+            if i in replayed:
+                assert not raw.get("previous_response_id") and reasoning
+                assert sum(v.get("type")=="custom_tool_call_output" for v in raw["input"])==1
+                assert any("content" in v and v["content"] is None for v in reasoning)
+            requests[-1]["replayed"]=i in replayed
+            requests[-1]["null_reasoning"]=sum("content" in v and v["content"] is None for v in reasoning)
+            for original,converted in zip(raw["input"],body["input"],strict=True):
+                if original.get("type")=="reasoning":
+                    expected=copy.deepcopy(original)
+                    if "content" in expected and expected["content"] is None:
+                        expected["content"]=[]
+                    assert converted==expected, 'invalid "reasoning" item: content: invalid type: null, expected a sequence'
             assert "output.encrypted_content" not in body.get("include",[]), 'Argument not supported: "output.encrypted_content" in "include" field'
             assert body.get("include",[]) == [v for v in raw.get("include",[]) if v!="output.encrypted_content"]
             assert all(t["type"] not in ("custom","namespace","tool_search") for t in body["tools"])
@@ -209,6 +228,8 @@ request_max_retries=0
 stream_max_retries=0
 capabilities.remote_compaction="v2"
 '''
+    if opts.replay_history:
+        conf=conf.replace("request_max_retries=0\nstream_max_retries=0\n","")
     (home/"config.toml").write_text(conf,encoding="utf8")
     p=child([opts.codex,"app-server","--listen","stdio://"],home,work)
     replies=queue.Queue()
@@ -249,6 +270,7 @@ capabilities.remote_compaction="v2"
                             "sandboxPolicy":{"type":"workspaceWrite","writableRoots":[str(work)],"networkAccess":False}})
         rpc(None,None,None)
         assert hits and len(requests)==(5 if grok else 1) and len(calls)==(2 if grok else 0)
+        if grok and ws and opts.replay_history:assert replayed=={2,4}
         assert all(v["effort"]==effort for v in requests)
         return dict(model=model,route=route,transport="ws" if ws else "sse",requests=requests,calls=calls,patch=file.read_text().strip())
     except Exception:
@@ -267,6 +289,8 @@ def main():
     for name in ["wire","codex","catalog","output"]:parser.add_argument("--"+name,required=True)
     parser.add_argument("--model",default=None)
     parser.add_argument("--rendered",default=None)
+    parser.add_argument("--replay-history",action="store_true",
+                        help="Exercise Codex full replay after a lost WebSocket continuation using default retry settings")
     parser.add_argument("--output-token-replay",action="store_true",
                         help="Use an OpenAI-named loopback provider with Codex output token replay enabled")
     opts=parser.parse_args()

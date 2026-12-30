@@ -38,7 +38,8 @@ async fn send(
         params["provider"] = json!(provider);
         params["account_id"] = json!(account);
         params["settings"] = Value::Null;
-        payload=serde_json::to_vec(&json!({"model":model,"input":[],
+        payload=serde_json::to_vec(&json!({"model":model,
+            "input":[{"type":"reasoning","content":null,"encrypted_content":"opaque"}],
             "include":["reasoning.encrypted_content","output.encrypted_content"],
             "tools":[{"type":"custom","name":"apply_patch"},{"type":"web_search","external_web_access":false}]})).unwrap();
     }
@@ -137,6 +138,10 @@ async fn round(transport: &str, model: &str, provider: &str) {
                     assert_eq!(params["body"], "replace");
                     let body: Value = serde_json::from_slice(&frame.payload).unwrap();
                     assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+                    assert_eq!(
+                        body["input"][0],
+                        json!({"type":"reasoning","content":[],"encrypted_content":"opaque"})
+                    );
                     assert_eq!(body["tools"].as_array().unwrap().len(), 1);
                     assert_eq!(body["tools"][0]["type"], "function");
                     alias = body["tools"][0]["name"].clone();

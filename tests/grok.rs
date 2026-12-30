@@ -2,6 +2,99 @@ use cpr_carpool_plus::grok::{adapt, supported};
 use serde_json::{Value, json};
 
 #[test]
+fn distinct_reasoning_ids_and_other_stream_data_pass_through() {
+    let mut d = adapt(&mut json!({"tools":[patch()]})).unwrap();
+    for i in [0, 2] {
+        let item = json!({"type":"reasoning","id":format!("rs_{i}")});
+        let mut frame = json!({"type":"response.output_item.added","output_index":i,"item":item});
+        d.event(&mut frame).unwrap();
+        assert_eq!(frame["item"], item);
+    }
+    let bytes =
+        br#"{ "type": "response.web_search_call.completed", "output_index": 1, "item_id": "ws" }"#;
+    assert_eq!(d.wire(bytes, false).unwrap().unwrap(), bytes);
+    let terminal = json!({"type":"response.incomplete","response":{"output":[{"type":"reasoning","id":"rs_2"}]}});
+    let mut out = terminal.clone();
+    d.event(&mut out).unwrap();
+    assert_eq!(out, terminal);
+}
+
+#[test]
+fn web_search_can_split_one_reasoning_id_across_output_indices() {
+    for sse in [false, true] {
+        let mut d = adapt(&mut json!({"tools":[patch(),{"type":"web_search"}]})).unwrap();
+        let mut send = |e: Value| {
+            let raw = if sse {
+                format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap())
+            } else {
+                e.to_string()
+            };
+            let bytes = d.wire(raw.as_bytes(), sse).unwrap().unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            let data = if sse {
+                text.split_once("data: ").unwrap().1.trim()
+            } else {
+                text
+            };
+            serde_json::from_str::<Value>(data).unwrap()
+        };
+        let original =
+            json!({"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"opaque"});
+        let web = json!({"type":"web_search_call","id":"ws_2","action":{"type":"search"}});
+        for (i, item) in [(0, &original), (1, &web)] {
+            for kind in ["response.output_item.added", "response.output_item.done"] {
+                let frame = json!({"type":kind,"output_index":i,"item":item});
+                assert_eq!(send(frame.clone()), frame);
+            }
+        }
+        let next =
+            send(json!({"type":"response.output_item.added","output_index":2,"item":original}));
+        let alias = next["item"]["id"].clone();
+        assert_ne!(alias, "rs_1");
+        assert!(alias.as_str().unwrap().starts_with("rs_"));
+        for kind in [
+            "response.reasoning_summary_text.delta",
+            "response.reasoning_text.done",
+        ] {
+            let part =
+                send(json!({"type":kind,"item_id":"rs_1","output_index":2,"summary_index":0}));
+            assert_eq!(part["item_id"], alias);
+        }
+        let end =
+            send(json!({"type":"response.output_item.done","output_index":2,"item":original}));
+        assert_eq!(end["item"], next["item"]);
+        let done = send(
+            json!({"type":"response.completed","response":{"output":[original,web,original]}}),
+        );
+        assert_eq!(
+            done["response"]["output"],
+            json!([original, web, next["item"]])
+        );
+        assert_eq!(done["response"]["output"][2]["encrypted_content"], "opaque");
+    }
+}
+
+#[test]
+fn replay_preserves_encrypted_reasoning_and_only_normalizes_explicit_null_content() {
+    let mut body = json!({"input":[
+        {"type":"reasoning","id":"r1","encrypted_content":"opaque","summary":[],"content":null},
+        {"type":"reasoning","id":"r2","summary":[{"type":"summary_text","text":"done"}],"content":null},
+        {"type":"reasoning","content":[{"type":"reasoning_text","text":"fixture"}]},
+        {"type":"reasoning","encrypted_content":"opaque"},
+        {"type":"message","content":null},
+        {"type":"function_call_output","output":null},
+        {"type":"reasoning","content":"not an array"}
+    ]});
+    let mut expected = body.clone();
+    expected["input"][0]["content"] = json!([]);
+    expected["input"][1]["content"] = json!([]);
+    adapt(&mut body).unwrap();
+    assert_eq!(body, expected);
+    adapt(&mut body).unwrap();
+    assert_eq!(body, expected);
+}
+
+#[test]
 fn codex_output_include_is_unsupported_by_xai() {
     let mut body = json!({"include":["output.encrypted_content"]});
     adapt(&mut body).unwrap();

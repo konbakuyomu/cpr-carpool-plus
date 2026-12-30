@@ -29,7 +29,7 @@
 
 ## Grok 工具与模型能力
 
-使用 v0.8.2 或更新版本。v0.8.1 会将 Codex 输出回放选项 `output.encrypted_content` 传给 xAI，导致部分桌面请求返回 400。v0.8.0 还可能因推理摘要索引缺失而中断，已撤出稳定发布。
+使用 v0.8.3 或更新版本。v0.8.3 修复完整历史重发时推理内容为 `null` 引发的 422，以及多次网页搜索后推理条目标识重复引发的流中断。v0.8.2 已修复 Codex 输出回放选项 `output.encrypted_content` 引发的 400。v0.8.0 还可能因推理摘要索引缺失而中断，已撤出稳定发布。
 
 在同一启用实例上保留原有四个绑定，另外绑定 `carpool.carpool-plus.middleware` 的 `attempt` 阶段，失败策略 `reject`，供应商 `xai`，模型范围为 `grok-4.5`、`grok-4.6`、`grok-4.7` 和 `grok-4.7-build-fast`。必须保留 `request`。只在 `request` 省略正文。只更新软件包而不挂载新阶段，工具适配不会运行。
 

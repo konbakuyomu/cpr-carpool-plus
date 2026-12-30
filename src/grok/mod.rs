@@ -151,6 +151,12 @@ impl Tools {
     fn history(&mut self, item: &mut Value) -> Result<()> {
         let kind = item["type"].as_str().unwrap_or_default();
         let mut replacement = match kind {
+            // During full history replay Codex serializes absent reasoning
+            // content as null. xAI expects an array whenever the key is present.
+            "reasoning" if item.get("content") == Some(&Value::Null) => {
+                item["content"] = Value::Array(Vec::new());
+                return Ok(());
+            }
             "custom_tool_call" => {
                 let text = item["input"].as_str().ok_or("补丁历史缺少原文")?;
                 json!({"type":"function_call","name":Tool::Custom(name(item)?.into()).alias(),

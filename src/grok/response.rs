@@ -1,6 +1,7 @@
 use super::{Result, Tool};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub struct Decoder {
@@ -8,6 +9,8 @@ pub struct Decoder {
     pub(super) names: BTreeMap<String, Tool>,
     pub(super) pending: BTreeMap<u64, Pending>,
     pub(super) buffered: usize,
+    pub(super) reasoning_ids: BTreeSet<String>,
+    pub(super) reasoning_by_index: BTreeMap<u64, (String, String)>,
 }
 
 pub(super) struct Pending {
@@ -44,6 +47,42 @@ fn summary_event(kind: &str) -> bool {
 impl Decoder {
     pub fn active(&self) -> bool {
         !self.names.is_empty()
+    }
+
+    // xAI sometimes resumes a reasoning item after a web search using its
+    // earlier id at a new index. CPR requires a distinct id per output slot.
+    // Remember only identities for this response, never the reasoning itself.
+    fn reasoning_item(&mut self, index: u64, item: &mut Value) -> Result<()> {
+        if item["type"] != "reasoning" {
+            return Ok(());
+        }
+        let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        if let Some((source, target)) = self.reasoning_by_index.get(&index) {
+            if id != source {
+                return Err("推理条目标识变化");
+            }
+            if source != target {
+                item["id"] = target.as_str().into();
+            }
+            return Ok(());
+        }
+        if self.reasoning_by_index.len() >= 4096 || id.len() > 1024 {
+            return Err("推理条目标识过多或过长");
+        }
+        let source = id.to_owned();
+        let mut target = source.clone();
+        if !self.reasoning_ids.insert(target.clone()) {
+            let digest = hex::encode(Sha256::digest(source.as_bytes()));
+            target = format!("rs_cpr_{index}_{}", &digest[..24]);
+            if !self.reasoning_ids.insert(target.clone()) {
+                return Err("推理条目标识冲突");
+            }
+            item["id"] = target.as_str().into();
+        }
+        self.reasoning_by_index.insert(index, (source, target));
+        Ok(())
     }
 
     fn restore(&self, item: &mut Value, added: bool, interrupted: bool) -> Result<Option<Tool>> {
@@ -95,6 +134,23 @@ impl Decoder {
     /// false suppresses intermediate JSON wrapper fragments. A complete custom
     /// string is delivered as one delta, preserving escapes across chunk splits.
     pub fn event(&mut self, event: &mut Value) -> Result<bool> {
+        if self.active()
+            && let Some(index) = event["output_index"].as_u64()
+        {
+            if matches!(
+                event["type"].as_str(),
+                Some("response.output_item.added" | "response.output_item.done")
+            ) {
+                if let Some(item) = event.get_mut("item") {
+                    self.reasoning_item(index, item)?;
+                }
+            } else if let Some((source, target)) = self.reasoning_by_index.get(&index)
+                && source != target
+                && event["item_id"] == source.as_str()
+            {
+                event["item_id"] = target.as_str().into();
+            }
+        }
         match event["type"].as_str() {
             Some(kind) if self.active() && summary_event(kind) => {
                 if event.get("content_index").is_none()
@@ -208,7 +264,19 @@ impl Decoder {
                 let interrupted = interrupted
                     || matches!(response["status"].as_str(), Some("incomplete" | "failed"));
                 if let Some(items) = response.get_mut("output").and_then(Value::as_array_mut) {
-                    for item in items {
+                    let streamed = !self.reasoning_by_index.is_empty();
+                    for (index, item) in items.iter_mut().enumerate() {
+                        // Partial/failed terminals may omit some earlier slots.
+                        // Only apply a streamed alias to the matching source.
+                        if self.active()
+                            && (!streamed
+                                || self
+                                    .reasoning_by_index
+                                    .get(&(index as u64))
+                                    .is_some_and(|(source, _)| item["id"] == source.as_str()))
+                        {
+                            self.reasoning_item(index as u64, item)?;
+                        }
                         self.restore(item, false, interrupted)?;
                     }
                 }
@@ -261,6 +329,12 @@ impl Decoder {
                     | "response.function_call_arguments.done"
             )
         ) && !event["type"].as_str().is_some_and(summary_event)
+            && !event["output_index"]
+                .as_u64()
+                .and_then(|i| self.reasoning_by_index.get(&i))
+                .is_some_and(|(source, target)| {
+                    source != target && event["item_id"] == source.as_str()
+                })
             && !event["response"]["output"].is_array()
             && !event["output"].is_array()
         {

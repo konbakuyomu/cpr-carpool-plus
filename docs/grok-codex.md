@@ -12,6 +12,8 @@
 | request | 执行原有鉴权和限额策略，按请求与密钥标识关联本轮，回程还原已编码的 JSON 或 SSE 事件 |
 | attempt | 只转换四个 Grok 的 Responses 请求。重试替换本轮映射，沿用原鉴权和结算 |
 | 输出回放 | v0.8.2 起仅从顶层 `include` 数组移除 xAI 拒绝的 `output.encrypted_content`，若因此变空则省略该参数。保留 `reasoning.encrypted_content`、其他选择项和历史中的加密内容。Grok 无法提供该可选的逐 token 输出回放。 |
+| 历史重发 | 上游找不到上一轮响应时，[CPR 会要求客户端重发完整历史](https://github.com/zyycn/codex-proxy-rs/blob/e110812fe1b6726459ce709ec11e7cb4f59c9643/backend/crates/providers/xai/src/provider/failure.rs#L253-L289)。v0.8.3 只把历史中推理条目的显式 `content: null` 转成空数组，保留摘要和加密内容。 |
+| 搜索后的推理条目 | xAI 可能在新的输出位置复用之前的推理 ID。v0.8.3 仅为同一响应内重复的推理 ID 分配别名，按输出位置关联后续事件和终态。工具调用 ID 不变。 |
 | 工具 | 自由格式输入包装为字符串参数，分组和同名函数使用稳定别名，客户端搜索结果转为本轮可见函数。调用 ID、工具结果和历史一并处理 |
 | 网页搜索 | 上游拒绝 `external_web_access`。不把仅缓存搜索提升为联网搜索。目录、导入页和响应头提示限制。只有缓存搜索或强制指定缓存搜索时拒绝请求 |
 
@@ -56,6 +58,8 @@ python -X utf8 tests/codex_loopback.py --wire target/debug/examples/grok_wire.ex
 还要追加 `--output-token-replay` 并换一个输出文件再跑一轮。该用例把隔离供应商命名为 `OpenAI`，开启输出回放，断言[对应版本的 Codex](https://github.com/openai/codex/blob/rust-v0.180.0-alpha.5.1/codex-rs/core/src/client.rs#L1478-L1481)确实发出两个选择项，再检查转换结果。仅用默认测试供应商会漏掉这个条件。真实上游复测同样要在客户端请求中包含两个选择项，并区分本地预转换和生产插件直连。
 
 v0.8.2 发布前复测覆盖两个模式，各 20 组桌面端隔离测试。开启回放时，四款 Grok 的 80 个生成请求在入口均携带两个选择项，出口均保留推理项。另用本地适配器和真实 xAI 上游完成 13 次合成请求，四款均完成函数、搜索、分组、文件修改和历史结果核对。4.6 将首轮的两个工具调用拆为两轮。这里的验收不要求模型总是并行调用。
+
+v0.8.3 的复测同时追加 `--output-token-replay --replay-history`。在 WebSocket 补丁与分组工具完成后分别模拟一次 `previous_response_not_found`，让真实桌面后端按默认策略恢复，核对重发的推理历史、工具配对和实际文件。普通 HTTP 流同样校验完整历史。关闭重试的探针不能替代此用例。两次网页搜索的脱敏事件回放还覆盖了不同位置共用推理 ID 的情形。
 
 ## 发布与回退
 
