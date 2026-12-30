@@ -11,7 +11,11 @@ use gateway_plugin_sdk::{
 pub async fn handle(
     mut call: RequestCall,
     cache: &DecisionCache,
+    bridge: &super::bridge::Bridge,
 ) -> Result<MiddlewareResponse, PluginFault> {
+    if call.request.head.mount == gateway_plugin_sdk::call::middleware::MiddlewareMount::Attempt {
+        return bridge.attempt(call).await;
+    }
     let original = call
         .context
         .request
@@ -28,7 +32,7 @@ pub async fn handle(
         now_ms(),
     )
     .await?;
-    call.next.run(call.request).await
+    bridge.request(call).await
 }
 
 pub(super) async fn authorize(

@@ -1,3 +1,5 @@
+mod bridge;
+
 use super::{
     Config, Manifest, PROTOCOL_VERSION, Stage, Value, json, lines, member, plugin, pool,
     schedule_request,
@@ -44,6 +46,7 @@ struct Host {
     index_conflicts: u8,
     fail_page_write: bool,
     journal_writes: usize,
+    catalog_rows: Option<Value>,
     lines: Value,
     offline: bool,
     verified: usize,
@@ -113,6 +116,7 @@ impl Host {
             index_conflicts: 0,
             fail_page_write: false,
             journal_writes: 0,
+            catalog_rows: None,
             lines: lines(),
             offline: false,
             verified: 0,
@@ -295,7 +299,7 @@ impl Host {
                         "host.auth.list" => {
                             assert_eq!(params, json!({}));
                             let _query: Value = serde_json::from_slice(&frame.payload).unwrap();
-                            let data = json!({"accounts":[{"account_id":"one","provider_id":"p","name":"test","upstream_user_id":self.identity,
+                            let data = json!({"accounts":[{"account_id":"one","provider_id":if self.catalog_rows.is_some(){"xai"}else{"p"},"name":"test","upstream_user_id":self.identity,
                             "credential_revision":1,"plan_type":"pro","authentication_kind":"oauth","enabled":true,
                             "credential_state":"valid","has_refresh_token":true}]});
                             write_frame(
@@ -481,7 +485,7 @@ impl Host {
                         {
                             assert!(frame.payload.is_empty());
                             self.next = Some(params);
-                            catalog = Some(json!({"models":[
+                            catalog = Some(self.catalog_rows.clone().unwrap_or_else(||json!({"models":[
                                 {"slug":"test-code","display_name":"Test Code","visibility":"list","supported_in_api":true,
                                  "base_instructions":"private","supported_reasoning_levels":[{"effort":"high"},{"effort":"ultra"},{"effort":"persistent"}],
                                  "default_reasoning_level":"high","context_window":272000,"input_modalities":["text","image"],"supports_parallel_tool_calls":true},
@@ -489,7 +493,7 @@ impl Host {
                                 {"slug":"ccs-internal","visibility":"list","supported_in_api":true},
                                 {"slug":"hidden","visibility":"hide","supported_in_api":true},
                                 {"slug":"disabled","visibility":"list","supported_in_api":false}
-                            ]}));
+                            ]})));
                             json!({"status":200,"version":"HTTP/1.1","headers":[],
                                 "body":{"kind":"handle","handle":"catalog"},"session":false})
                         }
@@ -997,11 +1001,14 @@ async fn portal_catalog_is_scoped_and_minimal() {
     assert_eq!(upstream["body"]["kind"], "empty");
     let data: Value = serde_json::from_slice(&host.response).unwrap();
     assert_eq!(
-        data,
-        json!({"models":[{"model":"test-code","displayName":"Test Code",
+        data["models"],
+        json!([{"model":"test-code","displayName":"Test Code",
             "reasoningLevels":["high","ultra"],"defaultReasoningLevel":"high","contextWindow":272000,
-            "inputModalities":["text","image"],"supportsParallelToolCalls":true}]})
+            "inputModalities":["text","image"],"supportsParallelToolCalls":true}])
     );
+    assert_eq!(data["capabilities"]["test-code"]["status"], "unverified");
+    assert_eq!(data["capabilities"]["test-code"]["autoImport"], false);
+    assert!(!data.to_string().contains("private"));
 }
 
 #[tokio::test]
@@ -1223,7 +1230,7 @@ async fn management_registration_and_version_conflict() {
     host.call(Stage::Registration, json!({}), &[]).await;
     let registration: Value = serde_json::from_slice(&host.response).unwrap();
     assert_eq!(registration["pages"][0]["entry"], "web/admin/index.html");
-    assert_eq!(registration["routes"].as_array().unwrap().len(), 11);
+    assert_eq!(registration["routes"].as_array().unwrap().len(), 13);
     assert!(!registration.to_string().contains("settings.js"));
     assert!(
         !registration["routes"]
@@ -1731,4 +1738,117 @@ async fn legacy_billing_is_nonblocking_and_only_matching_releases_write() {
     assert!(released.get("provider_policies").is_none());
     assert_eq!(released["budget_subject"], "legacy-budget");
     assert_eq!(released["billing_pending"], json!([]));
+}
+
+#[tokio::test]
+async fn authenticated_grok_catalog_intersects_import_and_current_key_and_line() {
+    let mut host = Host::configured(json!({"sessionCookieSecret":"signature"})).await;
+    let mut paid = pool("one");
+    paid["provider_id"] = json!("xai");
+    host.records.insert(("pools".into(), "a".into()), (paid, 1));
+    let model = "grok-4.7-build-fast";
+    host.catalog_rows = Some(json!({"models":[
+        {"slug":model,"visibility":"list","supported_in_api":true,
+         "context_window":256000,"max_context_window":500000,"effective_context_window_percent":95,
+         "input_modalities":["text"],"apply_patch_tool_type":"freeform","supports_search_tool":true,"base_instructions":"private",
+         "default_reasoning_level":"high","supported_reasoning_levels":[{"effort":"high"},{"effort":"xhigh"}]},
+        {"slug":"grok-4.5","visibility":"list","supported_in_api":true},
+        {"slug":"gpt-6.2-sol","visibility":"list","supported_in_api":true},
+        {"slug":"hidden","visibility":"hide","supported_in_api":true}
+    ]}));
+    let auth = h("Authorization", "Bearer test");
+    let login = http("/carpool-usage/api/login", std::slice::from_ref(&auth));
+    let result = host.call(Stage::Http, login, &[]).await;
+    let cookie: MiddlewareHeader = serde_json::from_value(result["headers"][0].clone()).unwrap();
+    let raw = String::from_utf8(cookie.value).unwrap();
+    let session = h("cookie", raw.split(';').next().unwrap());
+    let get = |uri: &str, headers: &[MiddlewareHeader]| {
+        let mut req = http(uri, headers);
+        req["request"]["method"] = json!("GET");
+        req
+    };
+    host.lines["lines"]["route"]["public_base_url"] = json!("https://edge.example");
+    let native = get(
+        "/carpool-usage/api/grok-route",
+        &[session.clone(), auth.clone(), h("X-Carpool-Line", "route")],
+    );
+    assert_eq!(
+        host.call(Stage::Http, native.clone(), &[]).await["status"],
+        200
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&host.response).unwrap(),
+        json!({"public_base_url":"https://edge.example"})
+    );
+    host.lines["lines"]["route"]["public_base_url"] = json!("https://second.example");
+    let portal = get(
+        "/carpool-usage/api/codex-models",
+        &[session, auth.clone(), h("X-Carpool-Line", "route")],
+    );
+    assert_eq!(
+        host.call(Stage::Http, portal.clone(), &[]).await["status"],
+        200
+    );
+    let page: Value = serde_json::from_slice(&host.response).unwrap();
+    assert_eq!(page["public_base_url"], "https://second.example");
+    assert!(!page.to_string().contains("private"));
+    assert_eq!(page["models"].as_array().unwrap().len(), 2);
+    assert_eq!(page["capabilities"][model]["status"], "verified");
+    let scope = "xai/oauth/codex-responses/grok-4.7-build-fast";
+    let edit = json!({"request":{"method":"POST","path":"api/capabilities","query":"","content_type":"application/json"},
+        "edit":{"id":scope,"version":0,"value":{"line":"route","policy":{"effort":"xhigh","maxContextWindow":400000}}}});
+    assert_eq!(host.call(Stage::Management, edit, &[]).await["status"], 200);
+    assert_eq!(
+        host.call(Stage::Http, portal.clone(), &[]).await["status"],
+        200
+    );
+    let page: Value = serde_json::from_slice(&host.response).unwrap();
+    assert_eq!(page["models"][0]["defaultReasoningLevel"], "xhigh");
+    let url = "/v1/models?carpool_models=grok-4.7-build-fast,gpt-6.2-sol,hidden,not-declared&client_version=0.180.0";
+    let remote = get(
+        url,
+        &[
+            auth.clone(),
+            h("x-fleet-line", "route"),
+            h("if-none-match", "stale"),
+        ],
+    );
+    assert_eq!(
+        host.call(Stage::Http, remote.clone(), &[]).await["status"],
+        200
+    );
+    let raw: Value = serde_json::from_slice(&host.response).unwrap();
+    assert_eq!(raw["models"].as_array().unwrap().len(), 1);
+    let row = &raw["models"][0];
+    assert_eq!(row["slug"], model);
+    assert_eq!(row["max_context_window"], 400000);
+    assert_eq!(
+        row["max_context_window"],
+        page["capabilities"][model]["effective"]["maxContextWindow"]
+    );
+    assert_eq!(row["apply_patch_tool_type"], "freeform");
+    assert_eq!(
+        row["default_reasoning_level"],
+        page["models"][0]["defaultReasoningLevel"]
+    );
+    assert_eq!(
+        host.next.as_ref().unwrap()["headers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    host.member["line_grants"] = json!({});
+    assert_eq!(host.call(Stage::Http, native, &[]).await["status"], 403);
+    assert_eq!(host.call(Stage::Http, remote, &[]).await["status"], 403);
+    assert_eq!(host.call(Stage::Http, portal, &[]).await["status"], 403);
+    host.catalog_rows = Some(json!({"models":[]}));
+    assert_eq!(
+        host.call(Stage::Http, get(url, &[auth]), &[]).await["status"],
+        200
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&host.response).unwrap()["models"],
+        json!([])
+    );
 }

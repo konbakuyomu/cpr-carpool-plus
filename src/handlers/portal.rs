@@ -9,7 +9,7 @@ use gateway_plugin_sdk::{
         data::{ClientKeyFactsQuery, VerifyClientRequest},
         middleware::MiddlewareHeader,
     },
-    client::{HostClient, HttpBody, HttpCall, HttpFrame, HttpResponse},
+    client::{HostClient, HttpBody, HttpCall, HttpResponse},
 };
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -251,7 +251,11 @@ async fn receipt(
 }
 
 // 宿主 models.list 只给 ID，无法区分隐藏项。限定为当前会话本人的 Key 和固定的目录路径。
-pub(super) async fn codex_models(mut call: HttpCall, config: &Config) -> Result<HttpResponse, u16> {
+pub(super) async fn import_data(
+    mut call: HttpCall,
+    config: &Config,
+    native: bool,
+) -> Result<HttpResponse, u16> {
     let secret = config
         .session_cookie_secret
         .as_deref()
@@ -270,15 +274,30 @@ pub(super) async fn codex_models(mut call: HttpCall, config: &Config) -> Result<
         })
         .await
         .map_err(|_| 401u16)?;
-    if client.client_key_id != id
-        || !call
-            .host
-            .get::<MemberPolicy>("members", &id)
-            .await
-            .map_err(|_| 503u16)?
-            .is_some_and(|m| m.enabled)
-    {
+    if client.client_key_id != id {
         return Err(403);
+    }
+    let member = call
+        .host
+        .get::<MemberPolicy>("members", &id)
+        .await
+        .map_err(|_| 503u16)?
+        .filter(|m| m.enabled)
+        .ok_or(403u16)?;
+    let line = super::capabilities::line(&call.request.headers, "x-carpool-line")?;
+    let url = super::capabilities::member_line(&call.host, &member, &line).await?;
+    if native {
+        if !super::capabilities::access(&call.host, &member)
+            .await?
+            .contains_key("xai")
+        {
+            return Err(403);
+        }
+        return Ok(response(
+            200,
+            "application/json",
+            json!({"public_base_url":url}).to_string().as_bytes(),
+        ));
     }
     // 按目标 Codex app-server 版本查询。启用 requireCodexClient 时，普通请求可能只返回其他厂商的模型。
     const CODEX_VERSION: &str = "0.180.0";
@@ -297,19 +316,10 @@ pub(super) async fn codex_models(mut call: HttpCall, config: &Config) -> Result<
         let _ = upstream.body.close().await;
         return Err(503);
     }
-    let mut bytes = Vec::new();
-    while let Some(frame) = upstream.body.read().await.map_err(|_| 503u16)? {
-        if let HttpFrame::Data(chunk) = frame {
-            if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
-                let _ = upstream.body.close().await;
-                return Err(503);
-            }
-            bytes.extend(chunk);
-        }
-    }
-    let catalog: Value = serde_json::from_slice(&bytes).map_err(|_| 503u16)?;
+    let (catalog, info) =
+        super::capabilities::catalog(&call.host, &mut upstream, &member, &line).await?;
     let rows = catalog["models"].as_array().ok_or(503u16)?;
-    let data = json!({"models": cc_switch_models(rows)});
+    let data = json!({"models": cc_switch_models(rows),"capabilities":info,"public_base_url":url});
     Ok(response(
         200,
         "application/json",
@@ -318,7 +328,7 @@ pub(super) async fn codex_models(mut call: HttpCall, config: &Config) -> Result<
 }
 
 // 只投影 CC Switch 深链允许的字段，避免把模型提示词或宿主私有数据带到浏览器。
-fn cc_switch_models(rows: &[Value]) -> Vec<Value> {
+pub(super) fn cc_switch_models(rows: &[Value]) -> Vec<Value> {
     let mut seen = std::collections::BTreeSet::new();
     let mut models = Vec::new();
     for row in rows {

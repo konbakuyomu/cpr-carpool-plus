@@ -14,6 +14,7 @@ const grokModel = 'grok-4.7'
 
 function clearKey() {
   importVersion++
+  page.querySelector('.catalog-picker')?.remove()
   sessionKey = ''
   clearTimeout(keyTimer)
   keyTimer = 0
@@ -28,6 +29,7 @@ window.addEventListener('beforeunload', clearKey)
 
 function withKey(id) {
   importVersion++
+  page.querySelector('.catalog-picker')?.remove()
   page.querySelector('.rekey')?.remove()
   if (sessionKey) return configActions.get(id)?.action(sessionKey)
   const form = text('form', '', page, 'rekey')
@@ -57,7 +59,7 @@ function toBase64(text) {
   for (const byte of new TextEncoder().encode(text)) binary += String.fromCharCode(byte)
   return btoa(binary)
 }
-function codexLinkToml(name, root, apiKey, model = codexModel, effort = 'high') {
+function codexLinkToml(name, root, apiKey, model, effort, query = '') {
   const baseUrl = root + '/v1'
   return `model_provider = ${JSON.stringify('custom')}
 model = ${JSON.stringify(model)}
@@ -67,7 +69,7 @@ model_reasoning_effort = ${JSON.stringify(effort)}
 [model_providers.custom]
 name = ${JSON.stringify(name)}
 base_url = ${JSON.stringify(baseUrl)}
-model_catalog_url = ${JSON.stringify(baseUrl + '/models')}
+model_catalog_url = ${JSON.stringify(baseUrl + '/models' + query)}
 wire_api = ${JSON.stringify('responses')}
 supports_websockets = true
 requires_openai_auth = false
@@ -79,10 +81,10 @@ remote_compaction = ${JSON.stringify('v2')}
 [model_providers.custom.http_headers]
 X-OpenAI-Actor-Authorization = ${JSON.stringify('proxy-managed')}`
 }
-function codexFullToml(name, root, apiKey) {
+function codexFullToml(name, root, apiKey, model, effort, query) {
   return `service_tier = ${JSON.stringify('default')}
 experimental_realtime_ws_base_url = ${JSON.stringify(root + '/v1')}
-${codexLinkToml(name, root, apiKey)}
+${codexLinkToml(name, root, apiKey, model, effort, query)}
 
 [features]
 api_key_model_discovery = true
@@ -109,43 +111,165 @@ function ccSwitchUrl(app, name, root, model, apiKey, toml, models) {
   })
 }
 
-async function importCodex(name, root, key, expiry) {
-  const version = importVersion
-  setLive('info', '正在读取可用模型…')
-  let models
+async function readImport(lineId, root, version, native = false) {
   try {
-    const r = await fetch('/carpool-usage/api/codex-models', {
-      headers:{ Authorization:'Bearer ' + key }, cache:'no-store', redirect:'error',
-      signal:AbortSignal.timeout(10000)
+    const headers = { Authorization:'Bearer ' + sessionKey }
+    if (lineId) headers['X-Carpool-Line'] = lineId
+    const r = await fetch('/carpool-usage/api/' + (native ? 'grok-route' : 'codex-models'), {
+      headers, cache:'no-store', redirect:'error', signal:AbortSignal.timeout(10000)
     })
     if (version !== importVersion) return
     if (r.status === 401 || r.status === 403) {
       clearKey()
-      return setLive('warn', '请再次点击导入，重新验证访问密钥。')
+      return setLive('warn', '密钥或线路权限已变，请重新验证。')
     }
     if (!r.ok) throw Error()
-    models = (await r.json()).models
-    if (!Array.isArray(models)) throw Error()
+    const data = await r.json()
+    if (version !== importVersion) return
+    if (typeof data.public_base_url !== 'string' || normalizeRoot(data.public_base_url) !== root) {
+      importVersion++
+      page.querySelector('.catalog-picker')?.remove()
+      return setLive('warn', '线路地址已变化，请刷新页面并重新选择。')
+    }
+    if (native) return data
+    if (!Array.isArray(data.models)) throw Error()
+    if (!data.models.length) return setLive('warn', '没有可导入的模型，请联系管理员检查模型权限。')
+    if (!data.capabilities) throw Error()
+    return data
   } catch {
-    if (version === importVersion) setLive('bad', '读取模型列表失败，请重试或使用「复制 Codex 配置」。')
-    return
+    if (version === importVersion) setLive('bad', '读取线路或模型列表失败，请重试。')
   }
-  if (version !== importVersion) return
-  if (!models.length) return setLive('warn', '没有可导入的模型，请联系管理员检查模型权限。')
+}
+
+function modelDetails(parent, info) {
+  const e = info.effective ?? {}
+  const n = v => v == null ? '未声明' : v.toLocaleString('en-US')
+  const state = v => v == null ? '未声明' : v ? '开' : '关'
+  const detail = text('details', '', parent)
+  text('summary', '窗口 ' + n(e.contextWindow) + ' · ' + (e.inputModalities?.join(' / ') || '输入未声明'), detail)
+  text('p', '最大 ' + n(e.maxContextWindow) + ' · 有效 ' + n(e.effectiveWindow) + ' · 压缩 ' + n(e.compact), detail)
+  text('p', '函数 ' + state(e.functions) + ' · 补丁 ' + state(e.patch) + ' · 分组 ' + state(e.namespace) + ' · 工具搜索 ' + state(e.search) + ' · 并行声明 ' + state(e.supportsParallelToolCalls), detail)
+  text('p', '推理档 ' + (e.reasoningLevels?.join(' / ') || '未声明') + ' · 默认 ' + (e.defaultReasoningLevel || '未声明'), detail)
+  if (info.tested) text('p', info.testedAt + ' · 函数、补丁、分组、搜索、多轮及并行调用已实测。', detail)
+  if (info.notices?.length) text('p', info.notices.join(' '), info.autoImport ? detail : parent, 'model-limit')
+}
+
+async function importCodex(name, root, lineId, expiry, copy) {
+  const version = importVersion
+  setLive('info', '正在读取可用模型…')
+  const catalog = await readImport(lineId, root, version)
+  if (!catalog || version !== importVersion) return
+  const { models, capabilities } = catalog
   const index = models.findIndex(m => m.model === codexModel)
   if (index > 0) models.unshift(models.splice(index, 1)[0])
-  const first = models[0]
-  const levels = first.reasoningLevels
-  const effort = !levels?.length || levels.includes('high') ? 'high' : first.defaultReasoningLevel || levels[0]
-  const launch = k => {
-    if (version !== importVersion) return
-    if (expiry != null && expiry <= Date.now()) return setLive('warn', '线路已过期，请刷新页面。')
-    const toml = codexLinkToml(name, root, k, first.model, effort)
-    importConfig(ccSwitchUrl('codex', name, root, first.model, k, toml, models), models.length)
+  const box = text('section', '', page, 'catalog-picker rekey')
+  text('h2', name + ' · 选择 Codex 模型', box)
+  text('p', '默认勾选已有 GPT 和编程验证通过的模型。展开每行查看能力与限制。', box)
+  const list = text('div', '', box, 'catalog-list')
+  const choices = models.map(m => {
+    const info = capabilities[m.model] ?? {}
+    const row = text('div', '', list, 'catalog-item')
+    const label = text('label', '', row)
+    const check = text('input', '', label)
+    check.type = 'checkbox'
+    check.value = m.model
+    check.checked = info.autoImport === true
+    text('strong', m.displayName || m.model, label)
+    text('span', ({verified:'编程已验证', baseline:'原有 GPT', partial:'部分可用'})[info.status] || '待验证', label)
+    modelDetails(row, info)
+    return {m, check}
+  })
+  const fields = text('div', '', box, 'catalog-fields')
+  const primary = text('select', '', text('label', '默认模型', fields))
+  const effort = text('select', '', text('label', '推理档', fields))
+  const fallback = !copy && choices.some(({m}) => capabilities[m.model]?.provider === 'xai')
+    ? text('select', '', text('label', 'Grok 目录方式', box, 'catalog-mode')) : null
+  if (fallback) {
+    text('option', '直连远程目录（保留编程工具）', fallback).value = 'remote'
+    text('option', '静态目录（关闭模型发现时使用）', fallback).value = 'static'
+    fallback.value = 'remote'
+    fallback.onchange = () => {
+      for (const {m, check} of choices) {
+        if (capabilities[m.model]?.provider === 'xai') check.checked = false
+      }
+      syncModels()
+    }
   }
-  if (navigator.userActivation?.isActive === false) {
-    showReady(launch, '导入 CC Switch', '已读取 ' + models.length + ' 个模型，请点击继续。')
-  } else launch(key)
+  const note = text('p', '', box, 'model-limit')
+  const actions = text('div', '', box, 'rekey-actions')
+  const submit = text('button', copy ? '确认复制配置' : '确认导入 CC Switch', actions, 'btn primary')
+  const close = text('button', '取消', actions, 'btn small')
+  close.onclick = () => { importVersion++; box.remove(); setLive('ok', '已取消') }
+  const chosen = () => choices.filter(c => c.check.checked).map(c => c.m)
+  function syncEffort() {
+    const model = chosen().find(m => m.model === primary.value)
+    const levels = model?.reasoningLevels?.length ? model.reasoningLevels : ['high']
+    effort.replaceChildren()
+    for (const level of levels) text('option', level, effort).value = level
+    effort.value = levels.includes(model?.defaultReasoningLevel) && capabilities[primary.value]?.provider === 'xai'
+      ? model.defaultReasoningLevel : levels.includes('high') ? 'high' : model?.defaultReasoningLevel || levels[0]
+  }
+  function syncModels() {
+    const selected = chosen()
+    const old = primary.value
+    primary.replaceChildren()
+    for (const m of selected) text('option', m.model, primary).value = m.model
+    primary.value = selected.some(m => m.model === old) ? old : selected[0]?.model || ''
+    if (primary.value !== old || !effort.value) syncEffort()
+    submit.disabled = primary.disabled = effort.disabled = !selected.length
+    note.textContent = fallback?.value === 'static'
+      ? '静态目录下 Grok 没有专用补丁和工具搜索，最大窗口按标准窗口写入。请主动勾选需要的模型。'
+      : !selected.length ? '请主动勾选至少一个模型。'
+      : selected.some(m => capabilities[m.model]?.provider === 'xai')
+        ? '已选 ' + selected.length + ' 个。Grok 不支持缓存网页搜索。请用 CC Switch 直连并启用模型发现，代理接管或旧静态目录可能丢失工具。'
+        : '已选 ' + selected.length + ' 个模型。配置含密钥，请勿转发。'
+  }
+  for (const {check} of choices) check.onchange = syncModels
+  primary.onchange = syncEffort
+  syncModels()
+  submit.onclick = () => confirmImport(false)
+  async function confirmImport(recheck) {
+    if (submit.disabled || !sessionKey || version !== importVersion) return
+    submit.disabled = true
+    const current = await readImport(lineId, root, version)
+    if (version !== importVersion) return
+    submit.disabled = false
+    if (!current) return
+    const selected = chosen()
+    const first = selected.find(m => m.model === primary.value)
+    if (!first) return syncModels()
+    if (selected.some(m => {
+      const updated = current.models.find(row => row.model === m.model)
+      const before = capabilities[m.model]
+      const after = current.capabilities[m.model]
+      return !updated || !after || JSON.stringify(updated) !== JSON.stringify(m) ||
+        JSON.stringify(after) !== JSON.stringify(before)
+    })) {
+      box.remove()
+      return setLive('warn', '模型或权限已变化，请重新选择。')
+    }
+    const ordered = [first, ...selected.filter(m => m !== first)]
+    const remote = copy || (fallback?.value !== 'static' && selected.some(m => capabilities[m.model]?.provider === 'xai'))
+    if (ordered.some(m => !/^[A-Za-z0-9._-]{1,128}$/.test(m.model))) {
+      return setLive('warn', '所选模型名称无法写入远程目录筛选。')
+    }
+    const query = '?carpool_models=' + ordered.map(m => m.model).join(',')
+    if (query.length > 4096) return setLive('warn', '模型列表过长，请减少选择。')
+    const level = effort.value
+    const launch = k => {
+      if (version !== importVersion || !k) return
+      if (expiry != null && expiry <= Date.now()) return setLive('warn', '线路已过期，请刷新页面。')
+      if (copy) return copyConfig(codexFullToml(name, root, k, first.model, level, query))
+      const toml = codexLinkToml(name, root, k, first.model, level, query)
+      importConfig(ccSwitchUrl('codex', name, root, first.model, k, toml, remote ? null : ordered), ordered.length)
+    }
+    box.remove()
+    if (!recheck && navigator.userActivation?.isActive === false) {
+      showReady(() => confirmImport(true), copy ? '复制配置' : '导入 CC Switch', '请点击继续，导出前会再次核对权限。')
+    } else return launch(sessionKey)
+  }
+  setLive('info', '请确认模型和推理档。')
+  box.scrollIntoView({ behavior:'smooth', block:'nearest' })
 }
 
 function text(tag, value, parent = page, cls) {
@@ -212,7 +336,7 @@ async function copyConfig(toml) {
     setLive('ok', '已复制')
   } catch (err) { setLive('bad', err.message) }
 }
-function address(list, name, url, expiry, hasOpenAi, hasXai, ticks, primary = false) {
+function address(list, name, url, expiry, hasOpenAi, hasXai, ticks, primary = false, lineId = '') {
   const item = text('div', '', list, primary ? 'el-item is-primary' : 'el-item')
   const top = text('div', '', item, 'el-top')
   text('span', name, top, 'el-name')
@@ -244,30 +368,38 @@ function address(list, name, url, expiry, hasOpenAi, hasXai, ticks, primary = fa
   if ((expiry != null && expiry <= Date.now()) || (!hasOpenAi && !hasXai)) return
   actions = text('div', '', item, 'el-actions')
   function configButton(label, action, primary = false) {
-    const id = JSON.stringify([root, name, label])
+    const id = JSON.stringify([lineId, root, name, label])
     configActions.set(id, { label, action:k => {
       if (expiry != null && expiry <= Date.now()) return setLive('warn', '线路已过期，请刷新页面。')
       return action(k)
     } })
     text('button', label, actions, primary ? 'btn small primary' : 'btn small').onclick = () => withKey(id)
   }
-  if (hasOpenAi) {
+  if (hasOpenAi || hasXai) {
     const title = 'CPR · ' + name
     const label = hasXai ? '导入 CC Switch (Codex)' : '导入 CC Switch'
-    configButton(label, key => importCodex(title, root, key, expiry), true)
-    configButton('复制 Codex 配置', key => copyConfig(codexFullToml(title, root, key)))
+    configButton(label, () => importCodex(title, root, lineId, expiry, false), true)
+    configButton('复制 Codex 配置', () => importCodex(title, root, lineId, expiry, true))
   }
   if (hasXai) {
     const title = 'CPR Grok · ' + name
     const label = '导入 CC Switch (Grok)'
-    configButton(label, key =>
-      importConfig(ccSwitchUrl('grokbuild', title, root, grokModel, key, grokToml(root, key))), true)
-    configButton('复制 Grok 配置', key => copyConfig(grokToml(root, key)))
+    async function native(copy) {
+      const version = importVersion
+      if (!await readImport(lineId, root, version, true) || version !== importVersion || !sessionKey) return
+      if (expiry != null && expiry <= Date.now()) return setLive('warn', '线路已过期，请刷新页面。')
+      const toml = grokToml(root, sessionKey)
+      if (copy) return copyConfig(toml)
+      importConfig(ccSwitchUrl('grokbuild', title, root, grokModel, sessionKey, toml))
+    }
+    configButton(label, () => native(false), true)
+    configButton('复制 Grok 配置', () => native(true))
   }
 }
 
 function render(data) {
-  importVersion++
+  // A refresh may use a different tab's cookie, including for identically named members.
+  clearKey()
   configActions.clear()
   clearInterval(clock)
   page.replaceChildren()
@@ -339,14 +471,14 @@ function render(data) {
   const edges = text('section', '', page, 'edge-lines')
   const head = text('div', '', edges, 'el-head')
   text('h2', '接口地址', head)
-  const lines = Object.values(data.lines)
+  const lines = Object.entries(data.lines)
   text('span', lines.length + ' 条加速线', head, 'el-count num')
   text('p', wechat
     ? '当前在微信内置浏览器中，无法拉起 CC Switch，请点右上角改用电脑系统浏览器打开，或使用下方「复制配置」'
     : 'Codex 模型列表需要 CC Switch v4.0.64 或更新版本。导入后请确认切换，完全退出并重开 ChatGPT。模型有变动时请重新导入。未弹窗可用「复制配置」。', edges, 'el-foot')
   const list = text('div', '', edges, 'el-list')
   if (data.free_base_url) address(list, '免费主站', data.free_base_url, null, hasOpenAi, hasXai, ticks, true)
-  for (const line of lines) address(list, line.name, line.public_base_url, line.expires_at_ms, hasOpenAi, hasXai, ticks)
+  for (const [id, line] of lines) address(list, line.name, line.public_base_url, line.expires_at_ms, hasOpenAi, hasXai, ticks, false, id)
   if (!data.free_base_url && !lines.length) text('p', '暂无可用地址', list, 'el-meta')
   if (data.new_api || data.budget_error) {
     const budgets = text('section', '', page, 'api-budgets')

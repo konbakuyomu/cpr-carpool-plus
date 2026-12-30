@@ -1,0 +1,89 @@
+{
+  "testedAt": "2026-12-30",
+  "client": "Codex 0.180.0-alpha.5.1",
+  "provider": "xai",
+  "access": "oauth",
+  "protocol": "codex-responses",
+  "toolTest": "Synthetic, HTTP SSE via CPA, isolated Rust adapter. No production plugin changes.",
+  "catalogTest": "Codex app-server loopback with unfiltered and selected remote model_catalog_url. No live model traffic in this layer.",
+  "models": {
+    "grok-4.5": {
+      "functions": true,
+      "patch": true,
+      "search": true,
+      "namespace": true,
+      "parallel": true,
+      "history": true,
+      "effort": "high",
+      "remote": true,
+      "import": true,
+      "wsLoopback": true,
+      "liveSlots": [
+        7,
+        10,
+        13,
+        17
+      ],
+      "chat": true
+    },
+    "grok-4.6": {
+      "functions": true,
+      "patch": true,
+      "search": true,
+      "namespace": true,
+      "parallel": true,
+      "history": true,
+      "effort": "xhigh",
+      "remote": true,
+      "import": true,
+      "wsLoopback": true,
+      "liveSlots": [
+        6,
+        9,
+        12,
+        16
+      ],
+      "chat": true
+    },
+    "grok-4.7": {
+      "functions": true,
+      "patch": true,
+      "search": true,
+      "namespace": true,
+      "parallel": true,
+      "history": true,
+      "effort": "xhigh",
+      "remote": true,
+      "import": true,
+      "wsLoopback": true,
+      "liveSlots": [
+        5,
+        8,
+        11,
+        15
+      ],
+      "chat": true
+    },
+    "grok-4.7-build-fast": {
+      "functions": true,
+      "patch": true,
+      "search": true,
+      "namespace": true,
+      "parallel": true,
+      "history": true,
+      "effort": "xhigh",
+      "remote": true,
+      "import": true,
+      "wsLoopback": true,
+      "liveSlots": [
+        2,
+        3,
+        4,
+        14,
+        18
+      ],
+      "chat": true,
+      "wsChat": true
+    }
+  }
+}

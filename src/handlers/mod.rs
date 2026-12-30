@@ -1,3 +1,5 @@
+pub mod bridge;
+pub mod capabilities;
 pub mod http;
 pub mod management;
 pub mod portal;

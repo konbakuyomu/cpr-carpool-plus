@@ -1,5 +1,5 @@
-const tabs = ['成员与余量', '拼车池', '加速线路']
-const views = [membersView, poolsView, linesView]
+const tabs = ['成员与余量', '拼车池', '加速线路', '模型能力']
+const views = [membersView, poolsView, linesView, capabilitiesView]
 
 function theme() {
   document.documentElement.dataset.theme = bridge.theme
@@ -19,7 +19,7 @@ async function load() {
   status.textContent = '同步中…'
   $('#sync').disabled = true
   try {
-    const routes = ['overview', 'pools', 'members', 'lines', 'audit', 'accounts']
+    const routes = ['overview', 'pools', 'members', 'lines', 'audit', 'accounts', 'capabilities']
     data = Object.fromEntries(await Promise.all(routes.map(async name => [name, await api(name)])))
     render()
     $('#audit').disabled = false

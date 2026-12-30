@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const READ: [&str; 4] = ["overview", "audit", "accounts", "keys"];
-const EDIT: [&str; 4] = ["pools", "members", "lines", "billing"];
+const EDIT: [&str; 5] = ["pools", "members", "lines", "billing", "capabilities"];
 const JSON: &str = "application/json";
 
 pub fn registration() -> ManagementRegistration {
@@ -55,6 +55,7 @@ pub fn registration() -> ManagementRegistration {
             "members.js",
             "pools.js",
             "lines.js",
+            "capabilities.js",
             "app.js",
         ]
         .map(|name| ManagementResource {
@@ -93,6 +94,26 @@ pub async fn write(
     edit: Edit,
     now: i64,
 ) -> Result<Value, PluginFault> {
+    if route == "capabilities" {
+        let line = edit.value["line"].as_str().unwrap_or_default();
+        let target = format!(
+            "{} · {}",
+            if line.is_empty() {
+                "免费主站"
+            } else {
+                line
+            },
+            edit.id
+        );
+        let saved = super::capabilities::update(store, &edit.id, edit.value, edit.version).await?;
+        append_audit(
+            store,
+            now,
+            json!({"at":now,"route":route,"id":edit.id,"name":target,"version":saved["version"]}),
+        )
+        .await?;
+        return Ok(saved);
+    }
     let (ns, id) = match route {
         "portal_fast" => ("members", edit.id.as_str()),
         "billing" if edit.value.get("release").is_some() => ("members", edit.id.as_str()),
@@ -538,6 +559,7 @@ async fn audit(host: &HostClient, now: i64) -> Result<Value, PluginFault> {
         let id = entry["id"].as_str().unwrap();
         let (action, ns) = match entry["route"].as_str() {
             Some("lines") => ("更新线路配置", "lines"),
+            Some("capabilities") => ("更新模型能力", "capabilities"),
             Some("billing") if id == "matrix" => ("更新价格覆盖", "pricing"),
             Some("billing") => ("解除待结算", "members"),
             Some("portal_fast") => ("自助调整 Fast", "members"),
@@ -552,6 +574,7 @@ async fn audit(host: &HostClient, now: i64) -> Result<Value, PluginFault> {
         } else {
             let name = match ns {
                 "lines" => Some("线路配置".into()),
+                "capabilities" => Some("模型能力".into()),
                 "pricing" => Some("价格矩阵".into()),
                 "pools" => {
                     if let Some(pool) = host.get::<Pool>(ns, id).await? {
@@ -585,6 +608,7 @@ async fn audit(host: &HostClient, now: i64) -> Result<Value, PluginFault> {
 async fn read(host: &HostClient, route: &str, now: i64) -> Result<Value, PluginFault> {
     match route {
         "accounts" => Ok(json!(accounts(host).await?)),
+        "capabilities" => super::capabilities::admin(host).await,
         "keys" => Ok(json!(keys(host).await?)),
         "lines" => Ok(host
             .get::<Value>("lines", "registry")

@@ -4,7 +4,7 @@
   "name": "carpool-plus",
   "displayName": "拼车策略与账本",
   "description": "拼车成员、线路和账号池策略",
-  "version": "0.7.4",
+  "version": "0.8.0",
   "license": "Apache-2.0",
   "engines": { "codex-proxy-rs": ">=3.70.0, <4.0.0" },
   "main": "bin/cpr-carpool-plus",
@@ -12,7 +12,7 @@
   "contributes": {
     "middleware": {
       "version": 7,
-      "stages": ["http", "request"],
+      "stages": ["http", "request", "attempt"],
       "inputFormats": ["http", "openai", "xai"],
       "outputFormats": ["http", "openai", "xai"],
       "httpPaths": ["/internal/edge-auth", "/carpool-usage", "/carpool-usage/*", "/v1/*"],
@@ -45,6 +45,7 @@
     "web/admin/members.js": "text/javascript",
     "web/admin/pools.js": "text/javascript",
     "web/admin/lines.js": "text/javascript",
+    "web/admin/capabilities.js": "text/javascript",
     "web/admin/app.js": "text/javascript",
     "web/portal/index.html": "text/html",
     "web/portal/app.js": "text/javascript",
@@ -52,6 +53,10 @@
     "web/portal/app.css": "text/css"
   },
   "state": [
+    {
+      "namespace": "capabilities", "schemaVersion": 1, "schema": { "type": "object" },
+      "maximumRecords": 2, "maximumBytes": 524288, "maximumValueBytes": 262144
+    },
     {
       "namespace": "pools", "schemaVersion": 1, "schema": { "type": "object" },
       "maximumRecords": 10000, "maximumBytes": 16777216, "maximumValueBytes": 262144

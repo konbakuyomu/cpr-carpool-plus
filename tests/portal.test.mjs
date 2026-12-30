@@ -16,14 +16,16 @@ async function openPage(models, options = {}) {
   const nodes = new Map()
   function element(tag) {
     const children = []
-    return {
+    const node = {
       tag, dataset: {}, style: { setProperty(){} },
       classList: { add(){}, remove(){}, toggle(){}, contains(){ return false } },
-      append: child => children.push(child), prepend: child => children.unshift(child),
-      replaceChildren(){ children.length = 0 }, focus(){}, scrollIntoView(){}, remove(){},
+      append: child => {children.push(child);child.parent=node}, prepend: child => {children.unshift(child); child.parent=node},
+      replaceChildren(){ children.length = 0 }, focus(){}, scrollIntoView(){}, remove(){ this.parent?.detach(this) },
+      detach(child){ const i=children.indexOf(child);if(i>=0)children.splice(i,1) },
       all(){ return [this, ...children.flatMap(c => c.all())] },
-      querySelector(tag){ return this.all().find(c => c.tag === tag) }
+      querySelector(tag){ return this.all().find(c => tag.startsWith('.') ? c.className?.split(' ').includes(tag.slice(1)) : c.tag === tag) }
     }
+    return node
   }
   const get = id => {
     if (!nodes.has(id)) nodes.set(id, element(id))
@@ -44,9 +46,16 @@ async function openPage(models, options = {}) {
       if (!loggedIn && !options.resume) return new Response(null, { status: 401 })
       return Response.json(loggedIn && options.changed ? options.changed : receipt)
     }
-    if (path === '/carpool-usage/api/codex-models') {
+    if (path.endsWith('/codex-models') || path.endsWith('/grok-route')) {
+      const id=init.headers['X-Carpool-Line']
+      const active=options.changed ?? receipt
+      const public_base_url=options.route ? options.route() : id ? active.lines[id]?.public_base_url : active.free_base_url
+      if (path.endsWith('/grok-route')) return Response.json({public_base_url}, {status:options.status ?? 200})
       if (options.wait) await options.wait
-      return Response.json({ models }, { status: options.status ?? 200 })
+      const current = options.lookup ? options.lookup() : models
+      const capabilities = Object.fromEntries(current.map(m => [m.model,options.info?.[m.model] ??
+        {provider:'openai',status:'baseline',autoImport:true,effective:m}]))
+      return Response.json({ models:current, capabilities, public_base_url }, { status: options.status ?? 200 })
     }
     throw Error('unexpected request')
   }
@@ -74,6 +83,8 @@ async function openPage(models, options = {}) {
       await b.onclick()
     },
     rekey: () => submit(page.querySelector('form')),
+    refresh: () => get('refresh').onclick(),
+    controls: tag => page.all().filter(c=>c.tag===tag),
     requests, window, copied: () => copied, status: () => get('status').textContent,
     labels: () => page.all().map(n => n.textContent).filter(Boolean).join(' '),
     link() {
@@ -110,6 +121,7 @@ test('Codex import includes the member catalog and preserves the selected route 
   const page = await openPage([other, preferred])
   for (const [index, host] of ['main','edge'].entries()) {
     await page.click('导入 CC Switch (Codex)', index)
+    await page.click('确认导入 CC Switch')
     const { q, config } = page.link()
     assert.equal(q.get('configFormat'), 'json')
     assert.equal(q.get('app'), 'codex')
@@ -121,7 +133,7 @@ test('Codex import includes the member catalog and preserves the selected route 
     assert.equal(q.get('endpoint'), base)
     const payload = JSON.parse(config)
     assert.deepEqual(payload.modelCatalog.models, [preferred, other])
-    assert.ok(payload.config.includes('model_catalog_url = "' + base + '/models"'))
+    assert.ok(payload.config.includes('model_catalog_url = "' + base + '/models?carpool_models=gpt-6.2-sol,gpt-test"'))
     assert.ok(payload.config.includes('experimental_bearer_token = "' + key + '"'))
     assert.match(payload.config, /supports_websockets = true/)
     assert.match(payload.config, /remote_compaction = "v2"/)
@@ -135,6 +147,7 @@ test('a restricted key never gains the preferred model or an unsupported effort'
   const only = { model:'gpt-test', reasoningLevels:['low','medium'], defaultReasoningLevel:'medium' }
   const page = await openPage([only])
   await page.click('导入 CC Switch (Codex)')
+  await page.click('确认导入 CC Switch')
   const { q, config } = page.link()
   assert.equal(q.get('model'), 'gpt-test')
   const payload = JSON.parse(config)
@@ -148,16 +161,20 @@ test('failed, empty or oversized catalogs do not launch a broken import', async 
   for (const [models, status] of [[[],200],[[],503],[[],403],[[{model:'m',displayName:'x'.repeat(24000)}],200]]) {
     const page = await openPage(models, { status })
     await page.click('导入 CC Switch (Codex)')
+    if (models.length) await page.click('确认导入 CC Switch')
     assert.equal(page.window.location.href, undefined)
     assert.match(page.status(), /重试|没有可导入|验证|过长/)
   }
 })
 
-test('copy and Grok still work without requesting a model list', async () => {
-  const page = await openPage([])
+test('copy uses a scoped catalog, native Grok import works independently', async () => {
+  const page = await openPage([{model:'gpt-6.2-sol'}])
   await page.click('复制 Codex 配置')
+  await page.click('确认复制配置')
   assert.match(page.copied(), /\[features\]\napi_key_model_discovery = true/)
   assert.match(page.copied(), /model = "gpt-6.2-sol"/)
+  assert.match(page.copied(), /carpool_models=gpt-6.2-sol/)
+  const count=page.requests.length
   await page.click('导入 CC Switch (Grok)', 1)
   const { q, config } = page.link()
   assert.equal(q.get('configFormat'), 'toml')
@@ -166,7 +183,7 @@ test('copy and Grok still work without requesting a model list', async () => {
   assert.match(config, /base_url = "https:\/\/edge.example\/v1"/)
   await page.click('复制 Grok 配置', 1)
   assert.equal(page.copied(), config)
-  assert.ok(page.requests.every(([url]) => !url.endsWith('codex-models')))
+  assert.deepEqual(page.requests.slice(count).map(([path])=>path),Array(2).fill('/carpool-usage/api/grok-route'))
 })
 
 test('re-entering a different key cannot reuse a previous member’s line', async () => {
@@ -180,6 +197,7 @@ test('re-entering a different key cannot reuse a previous member’s line', asyn
 test('a slow lookup waits for a fresh click before opening the external app', async () => {
   const page = await openPage([{ model:'gpt-test' }], { slow:true })
   await page.click('导入 CC Switch (Codex)')
+  await page.click('确认导入 CC Switch')
   assert.equal(page.window.location.href, undefined)
   await page.click('立即导入 CC Switch')
   assert.equal(page.link().q.get('model'), 'gpt-test')
@@ -195,3 +213,164 @@ test('a later Grok click supersedes a pending Codex import', async () => {
   await pending
   assert.equal(page.link().q.get('app'), 'grokbuild')
 })
+
+test('line URL rotation cancels export, even if the line id and models are unchanged', async () => {
+  for (const index of [0,1]) {
+    let route=index?receipt.lines.edge.public_base_url:receipt.free_base_url
+    const page=await openPage([{model:'gpt-test'}],{route:()=>route})
+    await page.click('导入 CC Switch (Codex)',index)
+    route='https://new.example'
+    await page.click('确认导入 CC Switch')
+    assert.equal(page.window.location.href,undefined)
+    assert.match(page.status(),/线路地址已变化/)
+    await page.click('复制 Grok 配置',index)
+    assert.equal(page.copied(),undefined)
+  }
+})
+
+test('a changed cookie cannot export a different member’s in-memory Grok key',async()=>{
+  const options={}
+  const page=await openPage([],options)
+  options.status=403
+  await page.click('复制 Grok 配置')
+  assert.equal(page.copied(),undefined)
+  assert.match(page.status(),/重新验证/)
+  const other={}
+  const second=await openPage([],other)
+  other.changed={...receipt,display_name:'another'}
+  await second.refresh()
+  await second.click('复制 Grok 配置')
+  assert.equal(second.copied(),undefined)
+  assert.match(second.labels(),/重新输入/)
+})
+
+test('a delayed user click rechecks revocation before opening the external app',async()=>{
+  let count=0
+  const page=await openPage([],{slow:true,lookup:()=>[{model:++count<=2?'gpt-test':'changed'}]})
+  await page.click('导入 CC Switch (Codex)')
+  await page.click('确认导入 CC Switch')
+  await page.click('立即导入 CC Switch')
+  assert.equal(count,3)
+  assert.equal(page.window.location.href,undefined)
+  assert.match(page.status(),/权限已变化/)
+})
+
+test('a GPT-only selection also scopes the URL of the static card',async()=>{
+  const page=await openPage([{model:'gpt-test'},{model:'unknown'}],{info:{unknown:{autoImport:false}}})
+  await page.click('导入 CC Switch (Codex)')
+  await page.click('确认导入 CC Switch')
+  const {config}=page.link()
+  assert.match(JSON.parse(config).config,/carpool_models=gpt-test"/)
+  assert.ok(!config.includes('unknown'))
+})
+
+const fast = { model:'grok-4.7-build-fast', contextWindow:256000, reasoningLevels:['medium','high','xhigh'], defaultReasoningLevel:'medium' }
+const verified = { provider:'xai', status:'verified', autoImport:true, effective:{...fast,maxContextWindow:500000,effectiveWindow:243200,compact:230400,patch:true,search:true} }
+const partial = { ...verified, status:'partial', autoImport:false, notices:['工具搜索未验证'] }
+
+test('Grok-only member with no verified models must opt in and can choose an effort', async () => {
+  const page = await openPage([fast], { changed:{...receipt,providers:{xai:[{}]}},info:{[fast.model]:partial} })
+  await page.click('导入 CC Switch (Codex)')
+  assert.match(page.labels(), /工具搜索未验证/)
+  assert.match(page.labels(), /主动勾选/)
+  assert.match(page.labels(), /500,000.*243,200.*230,400/)
+  await page.click('确认导入 CC Switch')
+  assert.equal(page.window.location.href,undefined)
+  const [check] = page.controls('input')
+  assert.equal(check.checked,false)
+  check.checked = true
+  check.onchange()
+  const [, level] = page.controls('select')
+  assert.equal(level.value,'medium')
+  level.value = 'xhigh'
+  await page.click('确认导入 CC Switch')
+  const {q,config} = page.link()
+  assert.equal(q.get('configFormat'),'toml')
+  assert.equal(q.get('model'),fast.model)
+  assert.match(config,/model_catalog_url = "https:\/\/main.example\/v1\/models\?carpool_models=grok-4\.7-build-fast"/)
+  assert.match(config,/model_reasoning_effort = "xhigh"/)
+  assert.doesNotMatch(config,/modelCatalog|model_catalog_json|gpt-/)
+})
+
+test('the link intersects member choices and the selected line, excluding restricted models', async () => {
+  const gpt = {model:'gpt-6.2-sol'}
+  const untested = {model:'grok-new'}
+  const page = await openPage([fast,untested,gpt],{info:{[fast.model]:verified,[untested.model]:partial}})
+  await page.click('导入 CC Switch (Codex)',1)
+  const inputs = page.controls('input')
+  assert.deepEqual(inputs.map(c=>c.checked),[true,true,false])
+  const [model] = page.controls('select')
+  model.value=fast.model
+  model.onchange()
+  await page.click('确认导入 CC Switch')
+  const {q,config} = page.link()
+  assert.equal(q.get('model'),fast.model)
+  assert.match(config,/https:\/\/edge.example\/v1\/models\?carpool_models=grok-4\.7-build-fast,gpt-6.2-sol/)
+  assert.ok(!config.includes(untested.model))
+  const calls=page.requests.filter(([k])=>k.endsWith('codex-models'))
+  assert.equal(calls.length,2)
+  assert.ok(calls.every(([,r])=>r.headers['X-Carpool-Line']==='edge'))
+})
+
+test('deauthorization between display and confirmation blocks both import and clipboard', async () => {
+  for (const copy of [false,true]) {
+    let first = true
+    const page = await openPage([fast],{info:{[fast.model]:verified},lookup:()=>{
+      if(first){first=false;return [fast]}
+      return [{model:'gpt-6.2-sol'}]
+    }})
+    await page.click(copy?'复制 Codex 配置':'导入 CC Switch (Codex)')
+    await page.click(copy?'确认复制配置':'确认导入 CC Switch')
+    assert.equal(page.window.location.href,undefined)
+    assert.equal(page.copied(),undefined)
+    assert.match(page.status(),/权限已变化/)
+  }
+})
+
+test('expired lines are absent and a new selection discards the previous picker', async () => {
+  const page=await openPage([fast],{info:{[fast.model]:verified},changed:{...receipt,lines:{edge:{...receipt.lines.edge,expires_at_ms:1}}}})
+  await page.click('导入 CC Switch (Codex)')
+  assert.equal(page.controls('button').filter(c=>c.textContent==='导入 CC Switch (Codex)').length,1)
+  await page.click('复制 Codex 配置')
+  assert.equal(page.controls('input').length,1)
+  assert.ok(!page.labels().includes('确认导入 CC Switch'))
+})
+
+test('offline discovery fallback retains the original static card and requires a separate opt-in',async()=>{
+  const page=await openPage([fast],{info:{[fast.model]:verified}})
+  await page.click('导入 CC Switch (Codex)')
+  const mode=page.controls('select')[2]
+  mode.value='static'
+  mode.onchange()
+  assert.match(page.labels(),/没有专用补丁/)
+  const check=page.controls('input')[0]
+  assert.equal(check.checked,false)
+  check.checked=true
+  check.onchange()
+  await page.click('确认导入 CC Switch')
+  assert.deepEqual(JSON.parse(page.link().config).modelCatalog.models,[fast])
+})
+
+test('the CC Switch direct TOML parser keeps the same-origin scoped URL and selected model',
+  {skip:!process.env.CC_DIRECT_PROBE}, async () => {
+    const {execFileSync}=await import('node:child_process')
+    const {writeFileSync}=await import('node:fs')
+    const cases=[]
+    for (const slug of ['grok-4.5','grok-4.6','grok-4.7',fast.model]) {
+      const item={...fast,model:slug,defaultReasoningLevel:'high'}
+      const page=await openPage([item],{info:{[slug]:verified}})
+      await page.click('导入 CC Switch (Codex)')
+      const [,level]=page.controls('select')
+      level.value=slug==='grok-4.5'?'high':'xhigh'
+      await page.click('确认导入 CC Switch')
+      const {q,config}=page.link()
+      assert.equal(q.get('configFormat'),'toml')
+      const rendered=execFileSync(process.env.CC_DIRECT_PROBE,[],{input:config,encoding:'utf8'})
+      assert.ok(rendered.includes('https://main.example/v1/models?carpool_models='+slug))
+      assert.ok(rendered.includes('model_reasoning_effort = "' +level.value+'"'))
+      assert.ok(!rendered.includes('model_catalog_json'))
+      assert.ok(!rendered.includes(key))
+      cases.push([slug,rendered])
+    }
+    if (process.env.CC_FIXTURE_OUTPUT) writeFileSync(process.env.CC_FIXTURE_OUTPUT,JSON.stringify(Object.fromEntries(cases)))
+  })

@@ -210,3 +210,10 @@ td { border-top: 1px dashed var(--rule); }
   #status::before { animation: none; }
   .meter > span { transition: none; }
 }
+
+.capability-table th, .capability-table td { padding: 5px 8px; font-size: 13px; }
+.capability-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(174px, 1fr)); gap: 9px 16px; }
+.capability-controls label { display: grid; grid-template-columns: 70px minmax(0,1fr); gap: 4px; }
+.capability-controls input[type=number], .capability-controls select { width: 100%; }
+dialog:has(.capability-table) form { gap: 9px; }
+dialog:has(.capability-table) p { margin: 0; font-size: 13px; }

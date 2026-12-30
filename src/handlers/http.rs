@@ -18,7 +18,20 @@ pub async fn handle(
         .split_once('?')
         .unwrap_or((&call.request.uri, ""));
     if path.starts_with("/v1/") {
+        let catalog = path == "/v1/models"
+            && call.request.method == "GET"
+            && query
+                .split('&')
+                .any(|p| p.starts_with("client_version=") || p.starts_with("carpool_models="));
+        let line = super::capabilities::line(&call.request.headers, "x-fleet-line");
         call.request.headers.retain(|h| !fleet(&h.name));
+        if catalog {
+            let result = match line {
+                Ok(line) => super::capabilities::remote(call, &line).await,
+                Err(status) => Err(status),
+            };
+            return Ok(result.unwrap_or_else(|status| HttpResponse::new(status, HttpBody::empty())));
+        }
         return call.next.run(call.request).await;
     }
     if path == "/internal/edge-auth" {
@@ -44,12 +57,19 @@ pub async fn handle(
         }
         return Ok(response);
     }
-    if path == "/carpool-usage/api/codex-models" && call.request.method == "GET" && query.is_empty()
+    if matches!(
+        path,
+        "/carpool-usage/api/codex-models" | "/carpool-usage/api/grok-route"
+    ) && call.request.method == "GET"
+        && query.is_empty()
     {
-        return Ok(match super::portal::codex_models(call, config).await {
-            Ok(response) => response,
-            Err(status) => HttpResponse::new(status, HttpBody::empty()),
-        });
+        let native = path.ends_with("/grok-route");
+        return Ok(
+            match super::portal::import_data(call, config, native).await {
+                Ok(response) => response,
+                Err(status) => HttpResponse::new(status, HttpBody::empty()),
+            },
+        );
     }
     let source = call
         .context

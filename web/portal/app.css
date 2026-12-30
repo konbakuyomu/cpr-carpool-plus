@@ -318,6 +318,21 @@ body.kp-user {
 .el-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .el-actions .btn { flex: 1 1 45%; min-width: 0; white-space: normal; padding: 5px 4px; }
 
+.catalog-picker { display: grid; gap: 10px; font-size: 13px; }
+.catalog-picker h2, .catalog-picker p { margin: 0; }
+.catalog-picker h2 { font-size: 16px; overflow-wrap: anywhere; }
+.catalog-list { max-height: min(46vh, 430px); overflow: auto; border-block: 1px dashed var(--kp-line); }
+.catalog-item { padding: 9px 2px; }
+.catalog-item + .catalog-item { border-top: 1px dotted var(--kp-line); }
+.catalog-item label { display: flex; align-items: center; gap: 7px; cursor: pointer; }
+.catalog-item input { margin: 0; accent-color: var(--kp-text); }
+.catalog-item strong { overflow-wrap: anywhere; flex: 1; }
+.catalog-item label span { font-size: 12px; color: var(--kp-text-2); }
+.catalog-item details, .catalog-item .model-limit { margin: 4px 0 0 21px; font-size: 12px; color: var(--kp-text-2); }
+.catalog-item summary { cursor: pointer; }
+.catalog-picker .model-limit { color: var(--kp-pending); font-size: 12px; }
+.catalog-fields { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 8px; }
+.catalog-picker select { display: block; width: 100%; margin-top: 4px; background: var(--kp-paper); color: var(--kp-text); border: 1px solid var(--kp-line); padding: 6px; font: inherit; }
 .rekey {
   margin: 10px 0; padding: 10px; border: 1px dashed var(--kp-rule);
   background: var(--kp-sunken); border-radius: 3px; font-size: var(--kp-fs-sm);

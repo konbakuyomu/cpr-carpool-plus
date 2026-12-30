@@ -18,20 +18,22 @@ fn plugin(config: Config) -> Result<ComposedPlugin, AuthorError> {
     let logins = Arc::new(handlers::portal::Logins::default());
     let cache = Arc::new(DecisionCache::default());
     let requests = Arc::clone(&cache);
+    let bridge = Arc::new(handlers::bridge::Bridge::default());
     PluginBuilder::from_json(include_bytes!("../plugin.json"))?
         .middleware(move |call: MiddlewareCall| {
             let config = Arc::clone(&config);
             let logins = Arc::clone(&logins);
             let requests = Arc::clone(&requests);
+            let bridge = Arc::clone(&bridge);
             async move {
                 match call {
                     MiddlewareCall::Http(call) => {
                         http::handle(*call, &config, &logins).await.map(Into::into)
                     }
-                    MiddlewareCall::Request(call) => {
-                        request::handle(*call, &requests).await.map(Into::into)
-                    }
-                    _ => unreachable!("only http and request are declared"),
+                    MiddlewareCall::Request(call) => request::handle(*call, &requests, &bridge)
+                        .await
+                        .map(Into::into),
+                    _ => unreachable!("only HTTP and model middleware are declared"),
                 }
             }
         })?
