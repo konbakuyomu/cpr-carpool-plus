@@ -49,6 +49,7 @@ jobs:
           for f in web/admin/*.js web/portal/*.js; do
             node --check "$f"
           done
+          node --test tests/portal.test.mjs
 
       - name: Run fmt, clippy, and tests in Bookworm container
         run: |

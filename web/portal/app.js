@@ -6,11 +6,14 @@ const usd = n => n == null ? '不限' : '$' + n.toFixed(2)
 let clock
 let sessionKey = ''
 let keyTimer = 0
+let importVersion = 0
+const configActions = new Map()
 const wechat = /MicroMessenger/i.test(navigator.userAgent)
 const codexModel = 'gpt-6.2-sol'
 const grokModel = 'grok-4.7'
 
 function clearKey() {
+  importVersion++
   sessionKey = ''
   clearTimeout(keyTimer)
   keyTimer = 0
@@ -23,9 +26,10 @@ function setKey(k) {
 window.addEventListener('pagehide', clearKey)
 window.addEventListener('beforeunload', clearKey)
 
-function withKey(action, label) {
-  if (sessionKey) return action(sessionKey)
+function withKey(id) {
+  importVersion++
   page.querySelector('.rekey')?.remove()
+  if (sessionKey) return configActions.get(id)?.action(sessionKey)
   const form = text('form', '', page, 'rekey')
   const fieldLabel = text('label', '为安全起见，请重新输入一次访问密钥以生成配置（仅在当前页面内存使用，不写入存储）', form)
   const input = document.createElement('input')
@@ -39,7 +43,7 @@ function withKey(action, label) {
   const cancel = text('button', '取消', actions, 'btn small')
   cancel.type = 'button'
   cancel.onclick = () => form.remove()
-  form.onsubmit = e => login(e, action, label)
+  form.onsubmit = e => login(e, id)
   form.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
   input.focus()
 }
@@ -53,12 +57,12 @@ function toBase64(text) {
   for (const byte of new TextEncoder().encode(text)) binary += String.fromCharCode(byte)
   return btoa(binary)
 }
-function codexLinkToml(name, root, apiKey) {
+function codexLinkToml(name, root, apiKey, model = codexModel, effort = 'high') {
   const baseUrl = root + '/v1'
   return `model_provider = ${JSON.stringify('custom')}
-model = ${JSON.stringify(codexModel)}
-review_model = ${JSON.stringify(codexModel)}
-model_reasoning_effort = ${JSON.stringify('high')}
+model = ${JSON.stringify(model)}
+review_model = ${JSON.stringify(model)}
+model_reasoning_effort = ${JSON.stringify(effort)}
 
 [model_providers.custom]
 name = ${JSON.stringify(name)}
@@ -96,11 +100,52 @@ base_url = ${JSON.stringify(root + '/v1')}
 api_key = ${JSON.stringify(apiKey)}
 api_backend = ${JSON.stringify('responses')}`
 }
-function ccSwitchUrl(app, name, root, model, apiKey, toml) {
+function ccSwitchUrl(app, name, root, model, apiKey, toml, models) {
+  const config = models ? JSON.stringify({ config:toml, modelCatalog:{ models } }) : toml
   return 'ccswitch://v1/import?' + new URLSearchParams({
     resource:'provider', app, name, homepage:root, endpoint:root + '/v1',
-    apiKey, model, enabled:'true', configFormat:'toml', config:toBase64(toml)
+    apiKey, model, enabled:'true', config:toBase64(config),
+    ...(models ? { configFormat:'json', apiFormat:'openai_responses' } : { configFormat:'toml' })
   })
+}
+
+async function importCodex(name, root, key, expiry) {
+  const version = importVersion
+  setLive('info', '正在读取可用模型…')
+  let models
+  try {
+    const r = await fetch('/carpool-usage/api/codex-models', {
+      headers:{ Authorization:'Bearer ' + key }, cache:'no-store', redirect:'error',
+      signal:AbortSignal.timeout(10000)
+    })
+    if (version !== importVersion) return
+    if (r.status === 401 || r.status === 403) {
+      clearKey()
+      return setLive('warn', '请再次点击导入，重新验证访问密钥。')
+    }
+    if (!r.ok) throw Error()
+    models = (await r.json()).models
+    if (!Array.isArray(models)) throw Error()
+  } catch {
+    if (version === importVersion) setLive('bad', '读取模型列表失败，请重试或使用「复制 Codex 配置」。')
+    return
+  }
+  if (version !== importVersion) return
+  if (!models.length) return setLive('warn', '没有可导入的模型，请联系管理员检查模型权限。')
+  const index = models.findIndex(m => m.model === codexModel)
+  if (index > 0) models.unshift(models.splice(index, 1)[0])
+  const first = models[0]
+  const levels = first.reasoningLevels
+  const effort = !levels?.length || levels.includes('high') ? 'high' : first.defaultReasoningLevel || levels[0]
+  const launch = k => {
+    if (version !== importVersion) return
+    if (expiry != null && expiry <= Date.now()) return setLive('warn', '线路已过期，请刷新页面。')
+    const toml = codexLinkToml(name, root, k, first.model, effort)
+    importConfig(ccSwitchUrl('codex', name, root, first.model, k, toml, models), models.length)
+  }
+  if (navigator.userActivation?.isActive === false) {
+    showReady(launch, '导入 CC Switch', '已读取 ' + models.length + ' 个模型，请点击继续。')
+  } else launch(key)
 }
 
 function text(tag, value, parent = page, cls) {
@@ -138,9 +183,10 @@ function left(ms) {
   if (hours) return hours + '小时' + mins % 60 + '分钟'
   return mins + '分钟'
 }
-function importConfig(url) {
+function importConfig(url, modelCount) {
+  if (url.length > 30000) return setLive('warn', '导入链接过长，请使用「复制配置」。')
   if (wechat) setLive('warn', '微信内置浏览器无法拉起 CC Switch，请使用电脑系统浏览器或复制配置。')
-  else if (url.length > 2000) setLive('warn', '导入链接较长，可能无法拉起 CC Switch，请尝试复制配置。')
+  else if (modelCount) setLive('info', '已准备 ' + modelCount + ' 个模型，请在 CC Switch 确认并切换，再完全退出并重开 ChatGPT。未弹窗可用「复制 Codex 配置」。')
   else setLive('info', '正在拉起 CC Switch…若 2 秒内未弹窗，说明本机未注册 ccswitch:// 协议（Windows 请用官方 .msi 安装版，免安装/Scoop 版请改点「复制配置」）。')
   window.location.href = url
 }
@@ -181,25 +227,32 @@ function address(list, name, url, expiry, hasOpenAi, hasXai, ticks, primary = fa
   })
   if ((expiry != null && expiry <= Date.now()) || (!hasOpenAi && !hasXai)) return
   actions = text('div', '', item, 'el-actions')
+  function configButton(label, action, primary = false) {
+    const id = JSON.stringify([root, name, label])
+    configActions.set(id, { label, action:k => {
+      if (expiry != null && expiry <= Date.now()) return setLive('warn', '线路已过期，请刷新页面。')
+      return action(k)
+    } })
+    text('button', label, actions, primary ? 'btn small primary' : 'btn small').onclick = () => withKey(id)
+  }
   if (hasOpenAi) {
     const title = 'CPR · ' + name
     const label = hasXai ? '导入 CC Switch (Codex)' : '导入 CC Switch'
-    text('button', label, actions, 'btn small primary').onclick = () => withKey(key =>
-      importConfig(ccSwitchUrl('codex', title, root, codexModel, key, codexLinkToml(title, root, key))), label)
-    text('button', '复制 Codex 配置', actions, 'btn small').onclick = () => withKey(key =>
-      copyConfig(codexFullToml(title, root, key)), '复制 Codex 配置')
+    configButton(label, key => importCodex(title, root, key, expiry), true)
+    configButton('复制 Codex 配置', key => copyConfig(codexFullToml(title, root, key)))
   }
   if (hasXai) {
     const title = 'CPR Grok · ' + name
     const label = '导入 CC Switch (Grok)'
-    text('button', label, actions, 'btn small primary').onclick = () => withKey(key =>
-      importConfig(ccSwitchUrl('grokbuild', title, root, grokModel, key, grokToml(root, key))), label)
-    text('button', '复制 Grok 配置', actions, 'btn small').onclick = () => withKey(key =>
-      copyConfig(grokToml(root, key)), '复制 Grok 配置')
+    configButton(label, key =>
+      importConfig(ccSwitchUrl('grokbuild', title, root, grokModel, key, grokToml(root, key))), true)
+    configButton('复制 Grok 配置', key => copyConfig(grokToml(root, key)))
   }
 }
 
 function render(data) {
+  importVersion++
+  configActions.clear()
   clearInterval(clock)
   page.replaceChildren()
   el('member').textContent = data.display_name
@@ -275,7 +328,7 @@ function render(data) {
   text('span', lines.length + ' 条加速线', head, 'el-count num')
   text('p', wechat
     ? '当前在微信内置浏览器中，无法拉起 CC Switch，请点右上角改用电脑系统浏览器打开，或使用下方「复制配置」'
-    : '一键导入需安装新版 CC Switch（推荐 v4.x，Windows 请用 .msi 安装版，免安装/Scoop 版未注册协议请用「复制配置」）；导入确认框默认勾选立即切换。', edges, 'el-foot')
+    : 'Codex 模型列表需要 CC Switch v4.0.64 或更新版本。导入后请确认切换，完全退出并重开 ChatGPT。模型有变动时请重新导入。未弹窗可用「复制配置」。', edges, 'el-foot')
   const list = text('div', '', edges, 'el-list')
   if (data.free_base_url) address(list, '免费主站', data.free_base_url, null, hasOpenAi, hasXai, ticks, true)
   for (const line of lines) address(list, line.name, line.public_base_url, line.expires_at_ms, hasOpenAi, hasXai, ticks)
@@ -302,6 +355,7 @@ function showSlip(id) {
 }
 function signedOut() {
   clearKey()
+  configActions.clear()
   clearInterval(clock)
   page.replaceChildren()
   el('member').textContent = ''
@@ -343,16 +397,17 @@ async function run(action, options, onLogin, force = false) {
     buttons.forEach(b => { b.disabled = false })
   }
 }
-function showReady(action, label) {
+function showReady(action, label, message = '密钥已验证，请点击按钮继续。') {
   page.querySelector('.rekey')?.remove()
   const bar = text('div', '', page, 'rekey')
-  text('p', '密钥已验证，请点击按钮继续：', bar)
+  text('p', message, bar)
   const actions = text('div', '', bar, 'rekey-actions')
   const go = text('button', '立即' + label, actions, 'btn primary')
   go.type = 'button'
   go.onclick = () => {
     bar.remove()
-    if (sessionKey) action(sessionKey)
+    if (sessionKey) return action(sessionKey)
+    setLive('warn', '密钥已过期，请重新选择线路并验证密钥。')
   }
   const cancel = text('button', '取消', actions, 'btn small')
   cancel.type = 'button'
@@ -360,20 +415,26 @@ function showReady(action, label) {
   page.prepend(bar)
   bar.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
 }
-function login(e, action, label) {
+function login(e, actionId) {
   e.preventDefault()
   el('err').textContent = ''
   const input = e.target.querySelector('input')
   const key = input.value
   input.value = ''
   if (/\s/.test(key)) {
-    if (action) setLive('bad', '密钥不能包含空白')
+    if (actionId) setLive('bad', '密钥不能包含空白')
     else el('err').textContent = '密钥不能包含空白'
     return
   }
   return run('login', {method:'POST', headers:{Authorization:'Bearer ' + key}}, async () => {
+    clearKey()
+    if (!await run('me')) return
     setKey(key)
-    if (await run('me') && action) showReady(action, label || '继续')
+    if (actionId) {
+      const match = configActions.get(actionId)
+      if (match) showReady(match.action, match.label)
+      else setLive('warn', '可用线路或权限已变更，请重新选择。')
+    }
   })
 }
 el('login').onsubmit = login

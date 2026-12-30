@@ -10,6 +10,14 @@
 - **自助小票页（`/carpool-usage`）**：热敏小票视觉（内嵌 Iosevka 子集 `"KP Receipt"` 双字重字体，独立 `font/woff2` 插件资源），支持按需限时 Fast（30 / 60 / 120 分钟）与右侧三栏历史（用量统计 / 每日账本 + 热力图 / 消费明细，直读 CPR `host.scan_usage_records`）。
 - **原生 CPR 定价与未计价提醒**。插件沿用 CPR 原生定价，管理页汇总近 7 天未计价的成功请求，不阻断正常请求。请在 CPR「系统设置 → 模型定价」补充对应模型价格。
 
+## 在 CC Switch 中选择 Codex 模型
+
+使用 CC Switch v4.0.64 或更高版本。在自助页选择线路，点「导入 CC Switch」，在确认框核对模型列表并切换到新卡片。完全退出并重新打开 ChatGPT，在 Codex 新对话中选择模型。旧卡片需要重新导入。
+
+插件通过同源的 `GET /carpool-usage/api/codex-models` 核对会话和访问密钥，在宿主内部查询 Codex 目录。导入只包含该密钥在目录中可见的模型和 CC Switch 接受的能力字段。默认选用 `gpt-6.2-sol`，不可见时使用列表第一项。实际调用仍受账号池、额度及模型权限限制。导入链接和复制出的配置都含密钥，请勿转发。
+
+CC Switch 生成的本地列表优先于远程目录。模型或权限调整后请重新导入。如需自动跟随远程目录、使用旧版客户端，或浏览器无法拉起 CC Switch，请改用「复制 Codex 配置」，并确认没有旧的 `model_catalog_json` 覆盖远程目录。
+
 ## 安装与自动检测更新
 
 ### 方式一：CPR 原生 GitHub Release 更新源（推荐）
@@ -46,7 +54,8 @@ bash packaging/build-linux.sh
 cargo fmt --check
 cargo clippy --all-targets
 cargo test
-node --check web/admin/*.js web/portal/*.js
+for f in web/admin/*.js web/portal/*.js; do node --check "$f"; done
+node --test tests/portal.test.mjs
 ```
 
 ## 开源协议

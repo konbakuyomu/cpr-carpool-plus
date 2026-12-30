@@ -44,6 +44,13 @@ pub async fn handle(
         }
         return Ok(response);
     }
+    if path == "/carpool-usage/api/codex-models" && call.request.method == "GET" && query.is_empty()
+    {
+        return Ok(match super::portal::codex_models(call, config).await {
+            Ok(response) => response,
+            Err(status) => HttpResponse::new(status, HttpBody::empty()),
+        });
+    }
     let source = call
         .context
         .request

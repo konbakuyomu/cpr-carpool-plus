@@ -9,7 +9,7 @@ use gateway_plugin_sdk::{
         data::{ClientKeyFactsQuery, VerifyClientRequest},
         middleware::MiddlewareHeader,
     },
-    client::{HostClient, HttpBody, HttpResponse},
+    client::{HostClient, HttpBody, HttpCall, HttpFrame, HttpResponse},
 };
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -229,6 +229,140 @@ async fn receipt(
         }
     }
     Ok(data)
+}
+
+// 宿主 models.list 只给 ID，无法区分隐藏项。限定为当前会话本人的 Key 和固定的目录路径。
+pub(super) async fn codex_models(mut call: HttpCall, config: &Config) -> Result<HttpResponse, u16> {
+    let secret = config
+        .session_cookie_secret
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or(503u16)?;
+    let cookie = header(&call.request.headers, "cookie")
+        .ok()
+        .flatten()
+        .ok_or(401u16)?;
+    let id = verify(cookie, secret, now_ms() / 1000).ok_or(401u16)?;
+    let auth = bearer(&call.request.headers)?;
+    let client = call
+        .host
+        .verify_client(VerifyClientRequest {
+            authorization: auth.into(),
+        })
+        .await
+        .map_err(|_| 401u16)?;
+    if client.client_key_id != id
+        || !call
+            .host
+            .get::<MemberPolicy>("members", &id)
+            .await
+            .map_err(|_| 503u16)?
+            .is_some_and(|m| m.enabled)
+    {
+        return Err(403);
+    }
+    // 按目标 Codex app-server 版本查询。启用 requireCodexClient 时，普通请求可能只返回其他厂商的模型。
+    const CODEX_VERSION: &str = "0.180.0";
+    call.request.uri = format!("/v1/models?client_version={CODEX_VERSION}");
+    call.request
+        .headers
+        .retain(|h| h.name.eq_ignore_ascii_case("authorization"));
+    call.request.headers.push(MiddlewareHeader {
+        name: "user-agent".into(),
+        value: format!("codex-app-server/{CODEX_VERSION} (cpr-carpool-plus; model catalog export)")
+            .into_bytes(),
+    });
+    call.request.body = HttpBody::empty();
+    let mut upstream = call.next.run(call.request).await.map_err(|_| 503u16)?;
+    if upstream.status != 200 {
+        let _ = upstream.body.close().await;
+        return Err(503);
+    }
+    let mut bytes = Vec::new();
+    while let Some(frame) = upstream.body.read().await.map_err(|_| 503u16)? {
+        if let HttpFrame::Data(chunk) = frame {
+            if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
+                let _ = upstream.body.close().await;
+                return Err(503);
+            }
+            bytes.extend(chunk);
+        }
+    }
+    let catalog: Value = serde_json::from_slice(&bytes).map_err(|_| 503u16)?;
+    let rows = catalog["models"].as_array().ok_or(503u16)?;
+    let data = json!({"models": cc_switch_models(rows)});
+    Ok(response(
+        200,
+        "application/json",
+        data.to_string().as_bytes(),
+    ))
+}
+
+// 只投影 CC Switch 深链允许的字段，避免把模型提示词或宿主私有数据带到浏览器。
+fn cc_switch_models(rows: &[Value]) -> Vec<Value> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut models = Vec::new();
+    for row in rows {
+        if row["visibility"] != "list" || row["supported_in_api"] != true {
+            continue;
+        }
+        let Some(slug) = row["slug"].as_str().map(str::trim).filter(|v| {
+            !v.is_empty()
+                && v.len() <= 128
+                && !v.starts_with("ccs-")
+                && !v.chars().any(char::is_control)
+        }) else {
+            continue;
+        };
+        if !seen.insert(slug) {
+            continue;
+        }
+        let mut item = json!({"model":slug});
+        if let Some(name) = row["display_name"].as_str().map(str::trim).filter(|n| {
+            !n.is_empty() && *n != slug && n.len() <= 160 && !n.chars().any(char::is_control)
+        }) {
+            item["displayName"] = json!(name);
+        }
+        let levels: Vec<_> = row["supported_reasoning_levels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r["effort"].as_str())
+            .filter(|v| {
+                matches!(
+                    *v,
+                    "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+                )
+            })
+            .collect();
+        if !levels.is_empty() {
+            item["reasoningLevels"] = json!(levels);
+            if let Some(default) = row["default_reasoning_level"]
+                .as_str()
+                .filter(|v| levels.contains(v))
+            {
+                item["defaultReasoningLevel"] = json!(default);
+            }
+        }
+        if let Some(size) = row["context_window"].as_u64().filter(|n| *n > 0) {
+            item["contextWindow"] = json!(size);
+        }
+        if let Some(parallel) = row["supports_parallel_tool_calls"].as_bool() {
+            item["supportsParallelToolCalls"] = json!(parallel);
+        }
+        let inputs: Vec<_> = row["input_modalities"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|v| matches!(*v, "text" | "image" | "audio"))
+            .collect();
+        if !inputs.is_empty() {
+            item["inputModalities"] = json!(inputs);
+        }
+        models.push(item);
+    }
+    models
 }
 
 pub async fn handle(

@@ -121,6 +121,7 @@ impl Host {
         let id = self.id;
         self.id += 2;
         self.next = None;
+        let mut catalog = None;
         let context = CallContext {
             request: Some(Arc::new(RequestContext {
                 method: "POST".into(),
@@ -420,7 +421,12 @@ impl Host {
                         }
                         CLIENT_VERIFY => {
                             self.verified += 1;
-                            assert!(!frame.payload.is_empty());
+                            let verify: Value = serde_json::from_slice(&frame.payload).unwrap();
+                            let key_id = if verify["authorization"] == "Bearer other" {
+                                "other"
+                            } else {
+                                "k"
+                            };
                             write_frame(
                                 &mut self.io,
                                 &Frame {
@@ -428,7 +434,7 @@ impl Host {
                                         id,
                                         result: json!({}),
                                     },
-                                    payload: serde_json::to_vec(&json!({"client_key_id":"k"}))
+                                    payload: serde_json::to_vec(&json!({"client_key_id":key_id}))
                                         .unwrap(),
                                 },
                             )
@@ -439,6 +445,42 @@ impl Host {
                         AFFINITY_LOOKUP => {
                             assert_eq!(params["key"], "session");
                             json!({"account_id":null})
+                        }
+                        NEXT_METHOD
+                            if stage == Stage::Http
+                                && params["uri"] == "/v1/models?client_version=0.180.0" =>
+                        {
+                            assert!(frame.payload.is_empty());
+                            self.next = Some(params);
+                            catalog = Some(json!({"models":[
+                                {"slug":"test-code","display_name":"Test Code","visibility":"list","supported_in_api":true,
+                                 "base_instructions":"private","supported_reasoning_levels":[{"effort":"high"},{"effort":"ultra"},{"effort":"persistent"}],
+                                 "default_reasoning_level":"high","context_window":272000,"input_modalities":["text","image"],"supports_parallel_tool_calls":true},
+                                {"slug":"test-code","visibility":"list","supported_in_api":true},
+                                {"slug":"ccs-internal","visibility":"list","supported_in_api":true},
+                                {"slug":"hidden","visibility":"hide","supported_in_api":true},
+                                {"slug":"disabled","visibility":"list","supported_in_api":false}
+                            ]}));
+                            json!({"status":200,"version":"HTTP/1.1","headers":[],
+                                "body":{"kind":"handle","handle":"catalog"},"session":false})
+                        }
+                        "host.http.body_read" if params["handle"] == "catalog" => {
+                            if let Some(data) = catalog.take() {
+                                write_frame(
+                                    &mut self.io,
+                                    &Frame {
+                                        message: Message::Result {
+                                            id,
+                                            result: json!({"eof":false}),
+                                        },
+                                        payload: serde_json::to_vec(&data).unwrap(),
+                                    },
+                                )
+                                .await
+                                .unwrap();
+                                continue;
+                            }
+                            json!({"eof":true})
                         }
                         NEXT_METHOD => {
                             assert!(frame.payload.is_empty());
@@ -887,6 +929,50 @@ async fn settings_must_be_an_object() {
         );
         assert!(host.next.is_none());
     }
+}
+
+#[tokio::test]
+async fn portal_catalog_is_scoped_and_minimal() {
+    let mut host = Host::configured(json!({"sessionCookieSecret":"signature"})).await;
+    let auth = h("Authorization", "Bearer test");
+    let login = http("/carpool-usage/api/login", std::slice::from_ref(&auth));
+    let result = host.call(Stage::Http, login, &[]).await;
+    let cookie: MiddlewareHeader = serde_json::from_value(result["headers"][0].clone()).unwrap();
+    let raw = String::from_utf8(cookie.value).unwrap();
+    let session = h("cookie", raw.split(';').next().unwrap());
+    let path = "/carpool-usage/api/codex-models";
+    for headers in [vec![auth.clone()], vec![session.clone()]] {
+        let mut req = http(path, &headers);
+        req["request"]["method"] = json!("GET");
+        assert_eq!(host.call(Stage::Http, req, &[]).await["status"], 401);
+        assert!(host.next.is_none());
+    }
+    let mut mismatched = http(path, &[session.clone(), h("Authorization", "Bearer other")]);
+    mismatched["request"]["method"] = json!("GET");
+    assert_eq!(host.call(Stage::Http, mismatched, &[]).await["status"], 403);
+    assert!(host.next.is_none());
+    let mut req = http(
+        path,
+        &[session, auth.clone(), h("X-Fleet-Edge-Verified", "1")],
+    );
+    req["request"]["method"] = json!("GET");
+    let response = host.call(Stage::Http, req, &[]).await;
+    assert_eq!(response["status"], 200);
+    let upstream = host.next.unwrap();
+    let headers: Vec<MiddlewareHeader> =
+        serde_json::from_value(upstream["headers"].clone()).unwrap();
+    assert_eq!(headers.len(), 2);
+    assert_eq!(headers[0].value, auth.value);
+    assert_eq!(headers[1].name, "user-agent");
+    assert!(headers[1].value.starts_with(b"codex-app-server/0.180.0 "));
+    assert_eq!(upstream["body"]["kind"], "empty");
+    let data: Value = serde_json::from_slice(&host.response).unwrap();
+    assert_eq!(
+        data,
+        json!({"models":[{"model":"test-code","displayName":"Test Code",
+            "reasoningLevels":["high","ultra"],"defaultReasoningLevel":"high","contextWindow":272000,
+            "inputModalities":["text","image"],"supportsParallelToolCalls":true}]})
+    );
 }
 
 #[tokio::test]
