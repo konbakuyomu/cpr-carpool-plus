@@ -92,10 +92,6 @@ pub async fn schedule(
     };
     let mut selected = None;
     let is_owner = member.effective_is_owner();
-    let load =
-        || crate::ledger::View::load(store, &ctx.client_key_id, &request.provider, is_owner, now);
-    let (mut view, mut revision) = load().await?;
-    view.holds.remove(&request.request_id);
     'pools: for allocation in member.effective_allocations() {
         let id = allocation.pool_id;
         if !ctx.account_group_ids.contains(&id) || history.as_ref().is_some_and(|b| b.pool_id != id)
@@ -119,6 +115,10 @@ pub async fn schedule(
             return Ok(Decision::Reject);
         }
         for attempt in 1..=3 {
+            let (mut view, revision) =
+                crate::ledger::View::for_pool(store, &ctx.client_key_id, &pool, is_owner, now)
+                    .await?;
+            view.holds.remove(&request.request_id);
             match view
                 .reserve(
                     store,
@@ -136,8 +136,6 @@ pub async fn schedule(
                     if attempt == 3 {
                         return Ok(Decision::Reject);
                     }
-                    (view, revision) = load().await?;
-                    view.holds.remove(&request.request_id);
                 }
                 Err(e) => return Err(e),
             }

@@ -116,6 +116,7 @@ impl PolicyStore for HostClient {
 pub struct MemoryStore {
     pub records: std::cell::RefCell<std::collections::BTreeMap<(String, String), (Value, u64)>>,
     pub affinity: Option<String>,
+    pub reject_journal: std::cell::Cell<bool>,
 }
 
 #[cfg(test)]
@@ -135,6 +136,14 @@ impl PolicyStore for MemoryStore {
     }
 
     async fn put(&self, request: StatePutRequest) -> Result<u64, PluginFault> {
+        if serde_json::to_vec(&request.value).unwrap().len() > 262_144
+            || (self.reject_journal.get() && request.key.starts_with("usage."))
+        {
+            return Err(PluginFault::new(
+                ErrorCode::Capacity,
+                "state quota is exhausted",
+            ));
+        }
         let mut records = self.records.borrow_mut();
         let key = (request.namespace, request.key);
         let current = records.get(&key).map(|(_, version)| *version);

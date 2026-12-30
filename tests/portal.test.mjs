@@ -17,7 +17,8 @@ async function openPage(models, options = {}) {
   function element(tag) {
     const children = []
     return {
-      tag, dataset: {}, classList: { add(){}, remove(){}, toggle(){}, contains(){ return false } },
+      tag, dataset: {}, style: { setProperty(){} },
+      classList: { add(){}, remove(){}, toggle(){}, contains(){ return false } },
       append: child => children.push(child), prepend: child => children.unshift(child),
       replaceChildren(){ children.length = 0 }, focus(){}, scrollIntoView(){}, remove(){},
       all(){ return [this, ...children.flatMap(c => c.all())] },
@@ -55,7 +56,7 @@ async function openPage(models, options = {}) {
     document: { getElementById: get, createElement: element, addEventListener(){},
       dispatchEvent(){}, querySelectorAll(){ return [] } },
     fetch, CustomEvent: class {}, setTimeout(){}, clearTimeout(){}, setInterval(){}, clearInterval(){},
-    TextEncoder, btoa, URLSearchParams, AbortSignal
+    TextEncoder, btoa, URLSearchParams, AbortSignal, requestAnimationFrame(fn){ fn() }
   })
   const submit = form => {
     form.querySelector('input').value = key
@@ -74,6 +75,7 @@ async function openPage(models, options = {}) {
     },
     rekey: () => submit(page.querySelector('form')),
     requests, window, copied: () => copied, status: () => get('status').textContent,
+    labels: () => page.all().map(n => n.textContent).filter(Boolean).join(' '),
     link() {
       const url = new URL(window.location.href)
       assert.equal(url.protocol, 'ccswitch:')
@@ -82,6 +84,25 @@ async function openPage(models, options = {}) {
     }
   }
 }
+
+test('receipt distinguishes upstream quota, member budget and temporary holds', async () => {
+  const pool = { pool_name: 'Pro', metering_mode: 'quota_percent', remaining_percent: 85.471,
+    remaining_usd: 1509.419, allocated_usd: 1766, held_usd: 4.415,
+    weekly_used_percent: [11], ledger_stale: false }
+  const open = p => openPage([], { changed:{ ...receipt, providers:{ openai:[p] } } })
+  const fresh = await open(pool)
+  assert.match(fresh.labels(), /官方周额度.*已用 11%.*剩余 89%/)
+  assert.match(fresh.labels(), /我的可用预算.*85\.5%.*\$1509\.42/)
+  assert.match(fresh.labels(), /我的临时预留.*\$4\.42/)
+  assert.doesNotMatch(fresh.labels(), /对账延迟/)
+  const stale = await open({ ...pool, weekly_used_percent:[0, null, 100], ledger_stale:true })
+  assert.match(stale.labels(), /已用 0%.*暂无数据.*已用 100%/)
+  assert.match(stale.labels(), /对账延迟/)
+  assert.doesNotMatch(stale.status(), /已同步/)
+  const unlimited = await open({ pool_name:'Other', metering_mode:'unlimited', remaining_usd:null })
+  assert.match(unlimited.labels(), /不限/)
+  assert.doesNotMatch(unlimited.labels(), /官方周额度|临时预留|undefined|NaN/)
+})
 
 test('Codex import includes the member catalog and preserves the selected route and key', async () => {
   const other = { model:'gpt-test', displayName:'测试', reasoningLevels:['medium','high'] }

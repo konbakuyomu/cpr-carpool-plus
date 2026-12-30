@@ -1,6 +1,7 @@
 pub mod cycle;
+mod journal;
 pub mod reconcile;
-use crate::domain::{MemberPolicy, MeteringMode, PolicyStore, Pool};
+use crate::domain::{MeteringMode, PolicyStore, Pool};
 use cycle::Cycle;
 use gateway_plugin_sdk::{
     PluginFault,
@@ -9,6 +10,7 @@ use gateway_plugin_sdk::{
         services::usage::{UsageCost, UsageOutcome, UsageRecordFact},
     },
 };
+pub use journal::recent;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -26,7 +28,7 @@ pub struct Charge {
     pub account: String,
     pub pool: String,
     pub epoch: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     outside: bool,
 }
 
@@ -42,45 +44,7 @@ pub struct Hold {
 }
 pub type Holds = BTreeMap<String, Hold>;
 
-#[derive(Serialize, Deserialize, Default)]
-pub struct Journal {
-    day: i64,
-    pub entries: BTreeMap<String, Charge>,
-}
-
-fn journal_key(member: &str, provider: &str, day: i64) -> String {
-    format!(
-        "usage.{}.{}.{}.{}",
-        member.len(),
-        member,
-        provider,
-        day.rem_euclid(9)
-    )
-}
-
-pub async fn recent(
-    store: &impl PolicyStore,
-    member: &str,
-    provider: &str,
-    now: i64,
-) -> Result<Vec<(String, Charge)>, PluginFault> {
-    let mut usage = vec![];
-    for day in (now - WEEK) / DAY..=now / DAY {
-        if let Some(j) = store
-            .get::<Journal>("ledgers", &journal_key(member, provider, day))
-            .await?
-            && j.day == day
-        {
-            usage.extend(
-                j.entries
-                    .into_iter()
-                    .filter(|(_, x)| x.at > now - WEEK && x.at <= now),
-            );
-        }
-    }
-    Ok(usage)
-}
-
+#[derive(Clone, Copy)]
 pub struct Completion<'a> {
     pub id: &'a str,
     pub event: Option<&'a str>,
@@ -109,7 +73,7 @@ pub async fn observe(store: &impl PolicyStore, e: &RequestCompleted) -> Result<(
         })
         .and_then(|c| c.total.as_ref())
         .and_then(|m| money(&m.amount, &m.currency));
-    if let (Some(member), Some(provider), Some(account)) =
+    let result = if let (Some(member), Some(provider), Some(account)) =
         (&e.client_key_id, &e.provider, &e.account_id)
         && e.terminal.outcome != RequestOutcome::Rejected
         && (e.terminal.outcome == RequestOutcome::Succeeded || usd.is_some())
@@ -127,110 +91,53 @@ pub async fn observe(store: &impl PolicyStore, e: &RequestCompleted) -> Result<(
                 model: e.upstream_model.as_deref().or(e.requested_model.as_deref()),
             },
         )
-        .await?;
-    }
-    release(store, Some(&e.request_id), 0).await
+        .await
+    } else {
+        Ok(())
+    };
+    // A completed request no longer owns a slot, even if reconciliation must retry its charge.
+    result.and(release(store, Some(&e.request_id), e.completed_at_ms as i64).await)
 }
 
-pub async fn replay(store: &impl PolicyStore, row: &UsageRecordFact) -> Result<(), PluginFault> {
+fn from_record(row: &UsageRecordFact) -> Option<Completion<'_>> {
     let d = &row.data;
     if !row.usage_counted || d.outcome == UsageOutcome::Running {
-        return Ok(());
+        return None;
     }
-    if let (Some(account), Some(provider), Some(at)) =
-        (&d.account_ref, &d.provider, d.completed_at_ms)
-    {
-        let usd = match &d.cost {
-            UsageCost::Known {
-                amount, currency, ..
-            } => money(amount, currency),
-            UsageCost::Unavailable => None,
-        };
-        settle(
-            store,
-            Completion {
-                id: &row.id,
-                event: None,
-                member: &d.client_key_ref,
-                provider,
-                account,
-                at,
-                usd,
-                model: d.model.as_deref().or(d.requested_model.as_deref()),
-            },
-        )
-        .await?;
-        release(store, Some(&row.id), 0).await?;
-    }
-    Ok(())
+    let usd = match &d.cost {
+        UsageCost::Known {
+            amount, currency, ..
+        } => money(amount, currency),
+        UsageCost::Unavailable => None,
+    };
+    Some(Completion {
+        id: &row.id,
+        event: None,
+        member: &d.client_key_ref,
+        provider: d.provider.as_deref()?,
+        account: d.account_ref.as_deref()?,
+        at: d.completed_at_ms?,
+        usd,
+        model: d.model.as_deref().or(d.requested_model.as_deref()),
+    })
 }
 
 pub async fn settle(store: &impl PolicyStore, x: Completion<'_>) -> Result<(), PluginFault> {
-    let day = x.at / DAY;
-    let key = journal_key(x.member, x.provider, day);
-    let (record, version) = store.read::<Journal>("ledgers", &key).await?;
-    if record.as_ref().is_some_and(|j| j.day > day) {
-        return Ok(());
-    }
-    let mut journal = record.filter(|j| j.day == day).unwrap_or_else(|| Journal {
-        day,
-        ..Journal::default()
-    });
-    let existing = match journal.entries.get_mut(x.id) {
-        Some(entry) => Some(entry),
-        None if x.event.is_some() => journal
-            .entries
-            .values_mut()
-            .find(|v| v.event.as_deref() == x.event),
-        None => None,
-    };
-    if let Some(entry) = existing {
-        if entry.usd.is_none() && x.usd.is_some() {
-            entry.usd = x.usd;
-            entry.model = None;
-            store.save("ledgers", &key, &journal, version).await?;
-        }
-        return Ok(());
-    }
-    let Some(member) = store.get::<MemberPolicy>("members", x.member).await? else {
-        return Ok(());
-    };
-    let mut matched = None;
-    for allocation in member.effective_allocations() {
-        let id = allocation.pool_id;
-        if let Some(pool) = store.get::<Pool>("pools", &id).await?
-            && pool.provider_id == x.provider
-            && let Some(epoch) = pool.account_epochs.get(x.account)
-        {
-            matched = Some((id, epoch.clone()));
-            break;
-        }
-    }
-    let Some((pool, epoch)) = matched else {
-        return Ok(());
-    };
-    if let Some(start) = store
-        .get::<serde_json::Value>("ledgers", &format!("epoch.{}", x.account))
-        .await?
-        && start["since"].as_i64().is_some_and(|since| x.at < since)
-    {
-        return Ok(());
-    }
-    journal.entries.insert(
-        x.id.into(),
-        Charge {
-            event: x.event.map(str::to_owned),
-            at: x.at,
-            usd: x.usd,
-            model: x.model.filter(|_| x.usd.is_none()).map(str::to_owned),
-            account: x.account.into(),
-            pool,
-            epoch,
-            outside: false,
-        },
-    );
-    store.save("ledgers", &key, &journal, version).await?;
-    Ok(())
+    journal::post(store, [x]).await
+}
+
+pub async fn replay(
+    store: &impl PolicyStore,
+    rows: &[Box<UsageRecordFact>],
+    now: i64,
+) -> Result<(), PluginFault> {
+    let done = rows
+        .iter()
+        .filter(|r| r.data.outcome != UsageOutcome::Running)
+        .map(|r| r.id.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    let result = journal::post(store, rows.iter().filter_map(|row| from_record(row))).await;
+    result.and(release_matching(store, |id| done.contains(id), now).await)
 }
 
 pub async fn release(
@@ -238,17 +145,30 @@ pub async fn release(
     id: Option<&str>,
     now: i64,
 ) -> Result<(), PluginFault> {
-    let (Some(mut holds), rev) = store.read::<Holds>("ledgers", "holds").await? else {
-        return Ok(());
-    };
-    let len = holds.len();
-    holds.retain(|key, h| Some(key.as_str()) != id && h.expires > now);
-    if holds.len() != len {
-        store.save("ledgers", "holds", &holds, rev).await?;
-    }
-    Ok(())
+    release_matching(store, |key| Some(key) == id, now).await
 }
 
+async fn release_matching(
+    store: &impl PolicyStore,
+    done: impl Fn(&str) -> bool,
+    now: i64,
+) -> Result<(), PluginFault> {
+    for retry in 0..3 {
+        let (Some(mut holds), rev) = store.read::<Holds>("ledgers", "holds").await? else {
+            return Ok(());
+        };
+        let len = holds.len();
+        holds.retain(|key, h| h.expires > now && !done(key));
+        if holds.len() == len {
+            return Ok(());
+        }
+        match store.save("ledgers", "holds", &holds, rev).await {
+            Err(e) if e.code == gateway_plugin_sdk::ErrorCode::Conflict && retry < 2 => continue,
+            result => return result.map(|_| ()),
+        }
+    }
+    unreachable!()
+}
 #[derive(Serialize)]
 pub struct Balance {
     pub capacity_usd: f64,
@@ -267,7 +187,15 @@ pub struct View<'a> {
     pub now: i64,
     pub usage: Vec<(String, Charge)>,
     pub holds: Holds,
+    cycles: BTreeMap<String, Option<Cycle>>,
 }
+
+fn pending_since(cycle: Option<&Cycle>, now: i64) -> i64 {
+    cycle.map_or(now - WEEK, |c| {
+        if c.reset > now { c.last_tick } else { c.reset }
+    })
+}
+
 impl<'a> View<'a> {
     pub async fn load(
         store: &impl PolicyStore,
@@ -276,7 +204,44 @@ impl<'a> View<'a> {
         is_owner: bool,
         now: i64,
     ) -> Result<(Self, Option<u64>), PluginFault> {
+        Self::read_view(store, member, provider, is_owner, now, None).await
+    }
+
+    // The scheduler and receipt only need charges since the last quota change.
+    // Keep the same cycle snapshot for the cut-off and the actual balance.
+    pub async fn for_pool(
+        store: &impl PolicyStore,
+        member: &'a str,
+        pool: &'a Pool,
+        is_owner: bool,
+        now: i64,
+    ) -> Result<(Self, Option<u64>), PluginFault> {
+        Self::read_view(store, member, &pool.provider_id, is_owner, now, Some(pool)).await
+    }
+
+    async fn read_view(
+        store: &impl PolicyStore,
+        member: &'a str,
+        provider: &'a str,
+        is_owner: bool,
+        now: i64,
+        pool: Option<&Pool>,
+    ) -> Result<(Self, Option<u64>), PluginFault> {
         let (holds, version) = store.read::<Holds>("ledgers", "holds").await?;
+        let mut cycles = BTreeMap::new();
+        let usage = match pool {
+            Some(pool) if matches!(pool.metering_mode, MeteringMode::QuotaPercent) => {
+                let mut after = now;
+                for (account, epoch) in &pool.account_epochs {
+                    let key = format!("active.{account}.{epoch}");
+                    let current = store.get::<Cycle>("ledgers", &key).await?;
+                    after = after.min(pending_since(current.as_ref(), now));
+                    cycles.insert(key, current);
+                }
+                journal::since(store, member, provider, after, now).await?
+            }
+            _ => recent(store, member, provider, now).await?,
+        };
         Ok((
             Self {
                 member,
@@ -284,7 +249,8 @@ impl<'a> View<'a> {
                 is_owner,
                 now,
                 holds: holds.unwrap_or_default(),
-                usage: recent(store, member, provider, now).await?,
+                usage,
+                cycles,
             },
             version,
         ))
@@ -300,10 +266,16 @@ impl<'a> View<'a> {
         let mut consumed = 0.;
         let mut free = 0.;
         for (account, epoch) in &pool.account_epochs {
-            let current = store
-                .get::<Cycle>("ledgers", &format!("active.{account}.{epoch}"))
-                .await?;
-            let cap = match &current {
+            let key = format!("active.{account}.{epoch}");
+            let loaded;
+            let current = match self.cycles.get(&key) {
+                Some(cached) => cached.as_ref(),
+                None => {
+                    loaded = store.get::<Cycle>("ledgers", &key).await?;
+                    loaded.as_ref()
+                }
+            };
+            let cap = match current {
                 Some(c) => c.capacity,
                 None if pool.default_account_prior_usd > 0. => pool.default_account_prior_usd,
                 None => store
@@ -319,13 +291,7 @@ impl<'a> View<'a> {
                 .map(|(_, x)| x)
                 .filter(|x| x.account == *account && x.epoch == *epoch && x.pool == id);
             if matches!(pool.metering_mode, MeteringMode::QuotaPercent) {
-                let tick = current.as_ref().map_or(self.now - WEEK, |c| {
-                    if c.reset > self.now {
-                        c.last_tick
-                    } else {
-                        c.reset
-                    }
-                });
+                let tick = pending_since(current, self.now);
                 let cycle = current.filter(|c| c.reset > self.now);
                 let pending = costs
                     .filter(|x| x.at > tick)

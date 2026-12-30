@@ -1,6 +1,6 @@
 use super::{header, http::bearer, management, now_ms};
 use crate::{
-    domain::{Config, EdgeLineRegistry, FastMode, MemberPolicy, PolicyStore, Pool},
+    domain::{Config, EdgeLineRegistry, FastMode, MemberPolicy, MeteringMode, PolicyStore, Pool},
     ledger::View,
 };
 use gateway_plugin_sdk::{
@@ -161,6 +161,11 @@ async fn receipt(
 ) -> Result<Value, u16> {
     let mut providers = BTreeMap::<String, Vec<Value>>::new();
     let mut facts = None;
+    let last_reconcile = host
+        .get::<Value>("ledgers", "scan")
+        .await
+        .map_err(|_| 503u16)?
+        .and_then(|v| v["reconciled_at"].as_i64());
     let is_owner = member.effective_is_owner();
     for allocation in member.effective_allocations() {
         let pool_id = &allocation.pool_id;
@@ -169,7 +174,7 @@ async fn receipt(
             .await
             .map_err(|_| 503u16)?
             .ok_or(503u16)?;
-        let (view, _) = View::load(host, id, &pool.provider_id, is_owner, now)
+        let (view, _) = View::for_pool(host, id, &pool, is_owner, now)
             .await
             .map_err(|_| 503u16)?;
         let balance = view
@@ -180,8 +185,17 @@ async fn receipt(
             facts = Some(management::accounts(host).await.map_err(|_| 503u16)?);
         }
         let mut reset = None;
+        let mut weekly_used = Vec::new();
         for account in pool.account_epochs.keys() {
-            if let Some((window, _)) = management::weekly(host, account).await {
+            let quota = management::weekly(host, account).await;
+            if matches!(pool.metering_mode, MeteringMode::QuotaPercent) {
+                weekly_used.push(quota.as_ref().and_then(|(w, _)| {
+                    w.used_percent.filter(|p| {
+                        (0.0..=100.0).contains(p) && w.reset_at_ms.is_none_or(|at| at > now)
+                    })
+                }));
+            }
+            if let Some((window, _)) = quota {
                 reset = reset
                     .into_iter()
                     .chain(window.reset_at_ms.filter(|t| *t > now))
@@ -189,6 +203,11 @@ async fn receipt(
             }
         }
         let mut row = management::balance_fields(&balance);
+        row["weekly_used_percent"] = json!(weekly_used);
+        row["held_usd"] = json!(balance.held_usd);
+        row["ledger_stale"] = json!(
+            balance.allocated_usd.is_some() && last_reconcile.is_none_or(|t| t < now - 300_000)
+        );
         row["pool_name"] = json!(management::pool_name(
             &pool,
             facts.as_deref().unwrap_or_default()

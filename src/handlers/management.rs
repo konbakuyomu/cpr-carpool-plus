@@ -338,10 +338,7 @@ pub(super) async fn weekly(host: &HostClient, account: &str) -> Option<(QuotaWin
         .await
         .ok()?;
     let observed = details.observed_at_ms?;
-    let window = details
-        .windows
-        .into_iter()
-        .find(|w| w.window_seconds == Some(604800))?;
+    let window = crate::ledger::reconcile::weekly_window(details.windows)?;
     Some((window, observed))
 }
 

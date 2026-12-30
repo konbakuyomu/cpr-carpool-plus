@@ -7,7 +7,7 @@ use crate::domain::{Config, MeteringMode, PolicyStore, Pool};
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
     call::{
-        data::{QuotaFactsQuery, QuotaHistoryQuery, QuotaHistorySample},
+        data::{QuotaFactsQuery, QuotaHistoryQuery, QuotaHistorySample, QuotaWindowDetails},
         host::{AUTH_LIST, AuthListRequest, AuthListResult},
         services::usage::*,
     },
@@ -89,6 +89,19 @@ async fn sample_capacity(
     Ok(capacity(&history, now, prior))
 }
 
+// A provider can report other, model-specific weekly buckets alongside the
+// shared Codex quota. Use the same bucket for the balance and the receipt.
+pub fn weekly_window(windows: Vec<QuotaWindowDetails>) -> Option<QuotaWindowDetails> {
+    windows
+        .into_iter()
+        .filter(|w| w.window_seconds == Some(604800))
+        .max_by_key(|w| match w.limit_id.as_deref() {
+            Some("codex") => 2,
+            None => 1,
+            _ => 0,
+        })
+}
+
 async fn update_account(
     host: &HostClient,
     account: &str,
@@ -103,11 +116,7 @@ async fn update_account(
         })
         .await?;
     let start = (now - WEEK).max(epoch.since);
-    for w in details
-        .windows
-        .into_iter()
-        .filter(|w| w.window_seconds == Some(604800))
-    {
+    if let Some(w) = weekly_window(details.windows) {
         let mut points = Vec::new();
         let mut cursor = None;
         loop {
@@ -284,17 +293,17 @@ pub async fn run(host: &HostClient, config: &Config, now: i64) -> Result<(), Plu
         .await?;
     let mut watermark = now;
     while let Some(batch) = reader.next_batch().await? {
+        let mut records = Vec::new();
         for item in batch.items {
             if let UsageReadItem::Record(row) = item {
                 if row.data.outcome == UsageOutcome::Running {
                     watermark = watermark.min(row.data.started_at_ms)
                 }
-                replay(host, &row).await?;
+                records.push(row);
             }
         }
+        replay(host, &records, now).await?;
     }
-    host.save("ledgers", "scan", &json!({"at":watermark}), rev)
-        .await?;
     let providers: BTreeSet<_> = accounts.values().map(|(p, _)| p).collect();
     let mut usage = BTreeMap::<String, Vec<(&str, Charge)>>::new();
     for provider in providers {
@@ -323,5 +332,14 @@ pub async fn run(host: &HostClient, config: &Config, now: i64) -> Result<(), Plu
             .collect();
         update_account(host, &account, &epoch, prior, &costs, now).await?;
     }
+    // A long-running request can pin 'at' even when the scan is up to date.
+    // Publish freshness only after every batch and account cycle succeeded.
+    host.save(
+        "ledgers",
+        "scan",
+        &json!({"at":watermark,"reconciled_at":now}),
+        rev,
+    )
+    .await?;
     Ok(())
 }

@@ -42,6 +42,8 @@ struct Host {
     accounts: Vec<Value>,
     fail_second_page: bool,
     index_conflicts: u8,
+    fail_page_write: bool,
+    journal_writes: usize,
     lines: Value,
     offline: bool,
     verified: usize,
@@ -109,6 +111,8 @@ impl Host {
             ],
             fail_second_page: false,
             index_conflicts: 0,
+            fail_page_write: false,
+            journal_writes: 0,
             lines: lines(),
             offline: false,
             verified: 0,
@@ -240,6 +244,31 @@ impl Host {
                                 params["namespace"].as_str().unwrap().to_string(),
                                 params["key"].as_str().unwrap().to_string(),
                             );
+                            if k.0 == "ledgers" && k.1.starts_with("usage.") {
+                                assert!(
+                                    serde_json::to_vec(&params["value"]).unwrap().len() <= 262144
+                                );
+                                assert_eq!(
+                                    params["expected_version"].as_u64(),
+                                    self.records.get(&k).map(|(_, v)| *v)
+                                );
+                                if self.fail_page_write && k.1.matches('.').count() > 4 {
+                                    write_frame(
+                                        &mut self.io,
+                                        &Frame::control(Message::Error {
+                                            id,
+                                            error: PluginFault::new(
+                                                ErrorCode::Capacity,
+                                                "capacity",
+                                            ),
+                                        }),
+                                    )
+                                    .await
+                                    .unwrap();
+                                    continue;
+                                }
+                                self.journal_writes += 1;
+                            }
                             if k.0 == "ledgers" && k.1 == "index" && self.index_conflicts > 0 {
                                 let (_, version) = self.records.get_mut(&k).unwrap();
                                 assert_eq!(params["expected_version"], *version);
@@ -503,7 +532,7 @@ impl Host {
                     assert!(self.next.is_none());
                     return json!({"fault":error});
                 }
-                Message::Error { error, .. } if self.fail_second_page => {
+                Message::Error { error, .. } if self.fail_second_page || self.fail_page_write => {
                     return json!({"error":error.message});
                 }
                 Message::Error { error, .. } => panic!("SDK error {error:?}"),
@@ -1012,6 +1041,17 @@ async fn portal_session_csrf_and_rate() {
     }
     assert_eq!(body["providers"]["p"][0]["remaining_percent"], 100.);
     assert_eq!(
+        body["providers"]["p"][0]["weekly_used_percent"],
+        json!([2.])
+    );
+    assert_eq!(
+        body["providers"]["p"][1]["weekly_used_percent"],
+        json!([null])
+    );
+    assert_eq!(body["providers"]["p"][0]["held_usd"], 0.);
+    assert_eq!(body["providers"]["p"][0]["ledger_stale"], true);
+    assert!(!body.to_string().contains("account_id"));
+    assert_eq!(
         body["providers"]["p"][0]["reset_at_ms"],
         host.at + crate::ledger::WEEK
     );
@@ -1096,6 +1136,56 @@ async fn maintenance_recovers_missing_event_without_double_charging() {
     assert_eq!(journal["entries"].as_object().unwrap().len(), 2);
     assert_eq!(journal["entries"]["lost"]["usd"], 3.);
     assert_eq!(journal["entries"]["r"]["event"], "event");
+}
+
+#[tokio::test]
+async fn failed_page_retries_from_checkpoint_without_double_spend() {
+    let mut host = Host::start().await;
+    let at = host.at;
+    let scan = ("ledgers".to_string(), "scan".to_string());
+    let holds = ("ledgers".to_string(), "holds".to_string());
+    host.records
+        .insert(scan.clone(), (json!({"at":at-900_000}), 1));
+    host.records.insert(holds.clone(),(json!({"req-1":{"member":"k","provider":"p","pool":"a","expires":at+300_000,"usd":0.25}}),1));
+    host.records.insert(
+        ("ledgers".into(), "index".into()),
+        (json!({"members":["k"],"pools":["a"]}), 1),
+    );
+    for i in 0..1000 {
+        host.scans.push(json!({"kind":"record","value":{"id":format!("req-{i}"),"routing_group_refs":[],"recovered":false,"request_counted":true,"usage_counted":true,
+            "data":{"client_key_ref":"k","account_ref":"one","provider":"p","operation":"responses","protocol":"openai","endpoint":"responses",
+            "client_transport":"http","started_at_ms":at-6,"completed_at_ms":at-5,"outcome":"succeeded","tokens":{},
+            "cost":{"kind":"known","source":"calculated","amount":"0.01","currency":"USD"}}}}));
+    }
+    host.fail_page_write = true;
+    let error = host.call(Stage::Maintenance, json!({}), &[]).await;
+    assert!(error.get("error").is_some());
+    assert_eq!(host.records[&scan].0, json!({"at":at-900_000}));
+    assert_eq!(host.records[&holds].0, json!({}));
+    assert_eq!(host.journal_writes, 1);
+    host.fail_page_write = false;
+    for _ in 0..2 {
+        host.call(Stage::Maintenance, json!({}), &[]).await;
+        assert!(host.records[&scan].0["reconciled_at"].as_i64().unwrap() >= at);
+        let cycle = &host.records[&("ledgers".into(), "active.one.epoch".into())].0;
+        assert!((cycle["attributed"]["k"].as_f64().unwrap() - 2.).abs() < 1e-8);
+        assert_eq!(host.journal_writes, 2);
+        let count: usize = host
+            .records
+            .iter()
+            .filter(|((ns, k), _)| ns == "ledgers" && k.starts_with("usage."))
+            .map(|(_, (v, _))| {
+                v["entries"].as_object().map_or(0, |rows| rows.len())
+                    + v["groups"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|g| g["rows"].as_object().unwrap().len())
+                        .sum::<usize>()
+            })
+            .sum();
+        assert_eq!(count, 1000);
+    }
 }
 
 #[tokio::test]

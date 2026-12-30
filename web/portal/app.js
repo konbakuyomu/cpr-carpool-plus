@@ -159,20 +159,36 @@ function setLive(state, msg) {
   el('live').dataset.state = state
   statusLine.textContent = msg
 }
-function quota(parent, title, percent, remaining, used) {
+function quota(parent, pool) {
+  const { pool_name: title, remaining_percent: percent, remaining_usd: remaining } = pool
   const level = percent === 0 ? 'over' : percent > 0 && percent <= 20 ? 'warn' : ''
   const win = text('div', '', parent, level ? 'win win-' + level : 'win')
   const top = text('div', '', win, 'win-top')
   text('span', title, top, 'win-title')
   if (level) text('span', level === 'over' ? '已用尽' : '余量偏低', top, 'win-state')
+  const weekly = pool.weekly_used_percent || []
+  weekly.forEach((used, i) => {
+    const label = '官方周额度' + (weekly.length > 1 ? ' · 账号 ' + (i + 1) : '')
+    const pct = n => Number(n.toFixed(1)) + '%'
+    const amount = used == null ? '暂无数据' : '已用 ' + pct(used) + ' · 剩余 ' + pct(100 - used)
+    const row = text('div', '', win, 'win-detail')
+    text('span', label, row)
+    text('span', amount, row, 'num')
+  })
+  if (pool.ledger_stale) text('p', '对账延迟，预算可能不准确', win, 'win-delay')
   const figs = text('div', '', win, 'win-figs')
-  if (used != null) text('span', '已用 ' + usd(used), figs, 'win-used num')
-  else if (percent != null) text('span', Number(percent.toFixed(1)) + '%', figs, 'win-used num')
-  text('span', '剩余 ' + usd(remaining), figs, 'win-left num')
+  if (remaining != null) text('span', '我的可用预算', figs, 'win-label')
+  if (percent != null) text('span', Number(percent.toFixed(1)) + '%', figs, 'win-used num')
+  text('span', remaining == null ? '不限' : usd(remaining), figs, 'win-left num')
   if (percent != null) {
     const track = text('div', '', win, level ? 'meter is-' + level : 'meter')
     const fill = text('span', '', track)
     requestAnimationFrame(() => { fill.style.setProperty('--p', percent + '%') })
+  }
+  if (remaining != null && pool.held_usd != null) {
+    const row = text('div', '', win, 'win-detail win-holds')
+    text('span', '我的临时预留', row)
+    text('span', usd(pool.held_usd), row, 'num')
   }
   return win
 }
@@ -270,8 +286,7 @@ function render(data) {
     const name = provider === 'openai' ? 'OpenAI' : provider === 'xai' ? 'Grok' : provider
     text('h2', name + ' · 拼车额度', section, 'pool-head')
     for (const pool of pools) {
-      const title = pool.pool_name
-      const win = quota(section, title, pool.remaining_percent, pool.remaining_usd)
+      const win = quota(section, pool)
       if (pool.reset_at_ms) {
         const reset = text('div', '', win, 'win-foot num')
         ticks.push(() => {
@@ -384,7 +399,8 @@ async function run(action, options, onLogin, force = false) {
     el('err').textContent = ''
     showSlip('desk')
     if (action === 'me') document.dispatchEvent(new CustomEvent('cpr:auth', { detail: { force } }))
-    setLive('ok', '已同步 · ' + new Date().toLocaleTimeString())
+    const delayed = Object.values(data.providers).some(pools => pools.some(p => p.ledger_stale))
+    setLive(delayed ? 'warn' : 'ok', (delayed ? '账本对账延迟' : '已刷新') + ' · ' + new Date().toLocaleTimeString())
     return true
   } catch (err) {
     setLive('bad', err.message)

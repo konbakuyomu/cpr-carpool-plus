@@ -244,6 +244,9 @@ body.kp-user {
 .win-warn .win-state { color: var(--kp-warn); }
 .win-over .win-state { color: var(--kp-over); }
 .win-figs { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; margin-top: 4px; }
+.win-detail { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 8px; margin-top: 6px; font-size: var(--kp-fs-sm); }
+.win-label, .win-holds { color: var(--kp-text-2); font-size: var(--kp-fs-xs); }
+.win-delay { color: var(--kp-warn); margin-top: 6px; font-size: var(--kp-fs-sm); font-weight: 600; }
 .win-used { font-size: var(--kp-fs-xl); font-weight: 700; letter-spacing: -.01em; }
 .win-left { margin-left: auto; font-size: 14px; font-weight: 600; }
 .win-over .win-used { color: var(--kp-over); }

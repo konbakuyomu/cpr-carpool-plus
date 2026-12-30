@@ -35,6 +35,183 @@ fn completed(id: &str, usd: Option<f64>) -> Completion<'_> {
     }
 }
 
+fn observed(id: &str, at: i64) -> gateway_plugin_sdk::call::observation::RequestCompleted {
+    serde_json::from_value(json!({
+        "event_id":format!("{id}:terminal"), "request_id":id, "config_revision":1,
+        "operation":"responses","client_key_id":"k","account_id":"one","provider":"p",
+        "completed_at_ms":at,"terminal":{"outcome":"succeeded","send_state":"sent","attempt_count":1},
+        "usage":{"cost":{"source":"calculated","status":"known","total":{"amount":"0.0041586","currency":"USD"}}}
+    })).unwrap()
+}
+
+#[tokio::test]
+async fn full_legacy_journal_accepts_new_completions_once_and_releases_holds() {
+    let store = policies().await;
+    let pool = store.get::<Pool>("pools", "a").await.unwrap().unwrap();
+    let mut old = json!({"day":0,"entries":{}});
+    for i in 0..1025 {
+        old["entries"][format!("{i:036}")] = json!({"at":2,"account":"one","pool":"a","epoch":"epoch",
+            "outside":false,"event":format!("e-{i}"),"usd":0.01});
+    }
+    let pad = 262_025 - serde_json::to_vec(&old).unwrap().len();
+    for i in 0..1025 {
+        old["entries"][format!("{i:036}")]["event"] = json!(format!(
+            "e-{i}{}",
+            "x".repeat(pad / 1025 + usize::from(i < pad % 1025))
+        ));
+    }
+    assert_eq!(serde_json::to_vec(&old).unwrap().len(), 262_025);
+    store
+        .save("ledgers", "usage.1.k.p.0", &old, None)
+        .await
+        .unwrap();
+    let id = "r".repeat(36);
+    let (mut view, rev) = View::load(&store, "k", "p", true, 3).await.unwrap();
+    assert!(
+        view.reserve(&store, rev, &id, "a", &pool, 100.)
+            .await
+            .unwrap()
+    );
+    ledger::observe(&store, &observed(&id, 4)).await.unwrap();
+    ledger::observe(&store, &observed(&id, 4)).await.unwrap();
+    ledger::settle(
+        &store,
+        Completion {
+            event: None,
+            at: 4,
+            ..completed(&id, Some(1.))
+        },
+    )
+    .await
+    .unwrap();
+    let (view, _) = View::load(&store, "k", "p", true, 5).await.unwrap();
+    assert_eq!(view.usage.len(), 1026);
+    assert!(view.holds.is_empty());
+    let balance = view.balance(&store, "a", &pool, 100.).await.unwrap();
+    assert!((balance.consumed_usd - 10.2541586).abs() < 1e-9);
+    assert!(
+        ledger::recent(&store, "k", "p", WEEK + 4)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    ledger::settle(
+        &store,
+        Completion {
+            at: 9 * DAY + 1,
+            ..completed("next", Some(1.))
+        },
+    )
+    .await
+    .unwrap();
+    ledger::settle(&store, completed("late", Some(1.)))
+        .await
+        .unwrap();
+    let rows = ledger::recent(&store, "k", "p", 9 * DAY + 3).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "next");
+}
+
+#[tokio::test]
+async fn failed_write_releases_only_the_completed_hold_and_preserves_error() {
+    let store = policies().await;
+    let pool = store.get::<Pool>("pools", "a").await.unwrap().unwrap();
+    for id in ["done", "running"] {
+        let (mut view, rev) = View::load(&store, "k", "p", true, 1).await.unwrap();
+        assert!(
+            view.reserve(&store, rev, id, "a", &pool, 100.)
+                .await
+                .unwrap()
+        );
+    }
+    store.reject_journal.set(true);
+    let err = ledger::observe(&store, &observed("done", 2))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Capacity);
+    let (view, _) = View::load(&store, "k", "p", true, 3).await.unwrap();
+    assert!(!view.holds.contains_key("done"));
+    assert!(view.holds.contains_key("running"));
+    assert!(view.usage.is_empty());
+    store.reject_journal.set(false);
+    ledger::observe(&store, &observed("done", 2)).await.unwrap();
+    assert_eq!(ledger::recent(&store, "k", "p", 3).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn multi_batch_backfill_keeps_one_charge_per_request_and_refreshes_unpriced() {
+    let store = policies().await;
+    let pool = store.get::<Pool>("pools", "a").await.unwrap().unwrap();
+    let now = 21 * DAY + 50_000;
+    let at = now - 100;
+    let rows:Vec<Box<gateway_plugin_sdk::call::services::usage::UsageRecordFact>>=(0..3200).map(|i|{
+        let mut row=json!({"id":format!("{i:036}"),"routing_group_refs":[],"recovered":false,"request_counted":true,"usage_counted":true,
+            "data":{"client_key_ref":"k","account_ref":"one","provider":"p","operation":"responses","protocol":"openai","endpoint":"responses",
+            "client_transport":"http","started_at_ms":at-2,"completed_at_ms":at,"outcome":"succeeded","tokens":{},
+            "cost":{"kind":"known","source":"calculated","amount":"0.01","currency":"USD"}}});
+        if i==2000{row["data"]["cost"]=json!({"kind":"unavailable"});}
+        serde_json::from_value(row).unwrap()
+    }).collect();
+    for batch in rows.chunks(1024) {
+        ledger::replay(&store, batch, now).await.unwrap();
+    }
+    let rows_before = ledger::recent(&store, "k", "p", now).await.unwrap();
+    assert_eq!(rows_before.len(), 3200);
+    assert_eq!(
+        rows_before.iter().filter(|(_, c)| c.usd.is_none()).count(),
+        1
+    );
+    let priced = format!("{:036}", 2000);
+    ledger::settle(
+        &store,
+        Completion {
+            at,
+            ..completed(&priced, Some(0.01))
+        },
+    )
+    .await
+    .unwrap();
+    for batch in rows.rchunks(751) {
+        ledger::replay(&store, batch, now).await.unwrap();
+    }
+    let cycle = Cycle {
+        capacity: 100.,
+        reset: now + DAY,
+        used: 3.,
+        last_tick: at - 1,
+        ..Cycle::default()
+    };
+    store
+        .save("ledgers", "active.one.epoch", &cycle, None)
+        .await
+        .unwrap();
+    ledger::settle(
+        &store,
+        Completion {
+            at: now - DAY,
+            ..completed("previous", Some(7.))
+        },
+    )
+    .await
+    .unwrap();
+    let (all, _) = View::load(&store, "k", "p", true, now).await.unwrap();
+    let (hot, _) = View::for_pool(&store, "k", &pool, true, now).await.unwrap();
+    assert_eq!(all.usage.len(), 3201);
+    assert_eq!(hot.usage.len(), 3200);
+    assert_eq!(
+        hot.usage
+            .iter()
+            .map(|(id, _)| id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        3200
+    );
+    for v in [all, hot] {
+        let balance = v.balance(&store, "a", &pool, 100.).await.unwrap();
+        assert!((balance.remaining_usd.unwrap() - 65.).abs() < 1e-7);
+    }
+}
+
 #[tokio::test]
 async fn prorate_external_and_reset() {
     let store = policies().await;
