@@ -299,13 +299,11 @@ pub async fn run(host: &HostClient, config: &Config, now: i64) -> Result<(), Plu
     let mut usage = BTreeMap::<String, Vec<(&str, Charge)>>::new();
     for provider in providers {
         for member in &index.members {
-            for charge in recent(host, member, provider, now).await? {
-                if charge.usd.is_some() {
-                    usage
-                        .entry(charge.account.clone())
-                        .or_default()
-                        .push((member, charge));
-                }
+            for (_, charge) in recent(host, member, provider, now).await? {
+                usage
+                    .entry(charge.account.clone())
+                    .or_default()
+                    .push((member, charge));
             }
         }
     }

@@ -72,13 +72,6 @@ pub async fn schedule(
     else {
         return Ok(Decision::Reject);
     };
-    if member
-        .billing_pending
-        .iter()
-        .any(|h| ctx.account_group_ids.contains(&h.pool_id))
-    {
-        return Ok(Decision::Reject);
-    }
     let candidates = &request.candidates;
     let session_key = ctx
         .session_id

@@ -3,9 +3,9 @@ use crate::domain::{
     DecisionCache, EdgeLineRegistry, MemberPolicy, PolicyStore, RequestDecisionContext,
 };
 use gateway_plugin_sdk::{
-    PluginFault,
+    ErrorCode, PluginFault,
     call::middleware::{MiddlewareHeader, MiddlewareRequestHead},
-    client::{MiddlewareBody, MiddlewareResponse, RequestCall},
+    client::{MiddlewareResponse, RequestCall},
 };
 
 pub async fn handle(
@@ -20,15 +20,14 @@ pub async fn handle(
     while let Some(h) = call.request.head.headers.iter().find(|h| fleet(&h.name)) {
         call.request.remove_header(h.name.clone());
     }
-    let head = &mut call.request.head;
-    if let Err(status) = authorize(&call.host, cache, head, original, now_ms()).await {
-        return Ok(MiddlewareResponse::direct(
-            &head.protocol,
-            status,
-            vec![],
-            MiddlewareBody::empty(),
-        ));
-    }
+    authorize(
+        &call.host,
+        cache,
+        &mut call.request.head,
+        original,
+        now_ms(),
+    )
+    .await?;
     call.next.run(call.request).await
 }
 
@@ -38,31 +37,26 @@ pub(super) async fn authorize(
     head: &mut MiddlewareRequestHead,
     original: &[MiddlewareHeader],
     now: i64,
-) -> Result<(), u16> {
+) -> Result<(), PluginFault> {
     if head.account_group_ids.is_empty() {
-        return Err(403);
+        return Err(PluginFault::new(ErrorCode::Rejected, "未分配账号组"));
     }
     let member = store
         .get::<MemberPolicy>("members", &head.client_key_id)
         .await
-        .map_err(|_| 503u16)?
+        .map_err(|_| PluginFault::new(ErrorCode::Capacity, "读取成员策略失败"))?
         .filter(|m| m.enabled)
-        .ok_or(403u16)?;
-    if member
-        .billing_pending
-        .iter()
-        .any(|hold| head.account_group_ids.contains(&hold.pool_id))
+        .ok_or_else(|| PluginFault::new(ErrorCode::Rejected, "成员不存在或已停用"))?;
+    if let Some(id) = header(original, "x-fleet-line")
+        .map_err(|_| PluginFault::new(ErrorCode::Rejected, "x-fleet-line 无效"))?
     {
-        return Err(403);
-    }
-    if let Some(id) = header(original, "x-fleet-line").map_err(|_| 403u16)? {
         let lines = store
             .get::<EdgeLineRegistry>("lines", "registry")
             .await
-            .map_err(|_| 503u16)?
-            .ok_or(403u16)?;
+            .map_err(|_| PluginFault::new(ErrorCode::Capacity, "读取线路配置失败"))?
+            .ok_or_else(|| PluginFault::new(ErrorCode::Rejected, "未配置线路"))?;
         if !lines.permits(&member, id, now) {
-            return Err(403);
+            return Err(PluginFault::new(ErrorCode::Rejected, "线路未授权"));
         }
     }
     let session = |name| match header(&head.headers, name)? {
@@ -70,11 +64,12 @@ pub(super) async fn authorize(
         None => header(original, name),
     };
     let session_id = session("session_id")
-        .map_err(|_| 403u16)?
-        .or(session("conversation_id").map_err(|_| 403u16)?)
+        .map_err(|_| PluginFault::new(ErrorCode::Rejected, "session_id 无效"))?
+        .or(session("conversation_id")
+            .map_err(|_| PluginFault::new(ErrorCode::Rejected, "conversation_id 无效"))?)
         .map(str::to_owned);
     if !head.settings.is_object() {
-        return Err(503);
+        return Err(PluginFault::new(ErrorCode::Capacity, "宿主请求设置无效"));
     }
     head.settings["fast_mode"] = member.fast_policy.effective(now).into();
     cache.insert(

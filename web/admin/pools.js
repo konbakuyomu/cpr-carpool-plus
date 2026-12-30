@@ -60,7 +60,7 @@ function poolsView() {
         if (a.reset_at_ms > Date.now()) el(meter, 'small', left(a.reset_at_ms) + '后重置')
         meter.title = '观测于 ' + date(a.observed_at_ms)
       }
-      el(line, 'small', '站外 ' + pct(a.unattributed_external) + ' · 参考容量 ' + usd(a.capacity_usd))
+      el(line, 'small', '未归属 ' + pct(a.unattributed_external) + ' · 参考容量 ' + usd(a.capacity_usd))
       btn(line, '换号重置周期', () => modal('确认重置周期', form => {
         el(form, 'p', '确认已更换「' + a.name + '」的账号并开始新周期？')
         return () => {

@@ -453,6 +453,14 @@ impl Host {
                     };
                     Frame::control(Message::Result { id, result })
                 }
+                Message::Error {
+                    id: response_id,
+                    error,
+                } if stage == Stage::Request => {
+                    assert_eq!(id, response_id);
+                    assert!(self.next.is_none());
+                    return json!({"fault":error});
+                }
                 Message::Error { error, .. } if self.fail_second_page => {
                     return json!({"error":error.message});
                 }
@@ -500,40 +508,50 @@ async fn websocket_rechecks_original_line_each_round() {
     }
     host.member["line_grants"]["route"]["enabled"] = json!(false);
     let result = host.call(Stage::Request, request(&[]), &original).await;
-    assert_eq!(result["status"], 403);
+    assert_eq!(result["fault"]["code"], json!(ErrorCode::Rejected));
     assert!(host.next.is_none());
 }
 
 #[tokio::test]
-async fn group_member_billing_and_store_gates() {
+async fn request_faults_across_protocols_and_transports() {
+    let mut host = Host::start().await;
+    for protocol in ["openai", "xai"] {
+        for transport in ["http_json", "http_sse", "web_socket"] {
+            let mut req = request(&[]);
+            req["protocol"] = json!(protocol);
+            req["transport"] = json!(transport);
+            host.member["enabled"] = json!(false);
+            host.offline = false;
+            let denied = host.call(Stage::Request, req.clone(), &[]).await;
+            assert_eq!(denied["fault"]["code"], json!(ErrorCode::Rejected));
+            host.member["enabled"] = json!(true);
+            host.offline = true;
+            let offline = host.call(Stage::Request, req, &[]).await;
+            assert_eq!(offline["fault"]["code"], json!(ErrorCode::Capacity));
+        }
+    }
+}
+
+#[tokio::test]
+async fn group_member_and_header_gates() {
     let mut host = Host::start().await;
     let mut empty = request(&[]);
     empty["account_group_ids"] = json!([]);
-    assert_eq!(host.call(Stage::Request, empty, &[]).await["status"], 403);
+    assert_eq!(
+        host.call(Stage::Request, empty, &[]).await["fault"]["code"],
+        "rejected"
+    );
     let mut unknown = request(&[]);
     unknown["client_key_id"] = json!("unknown");
-    assert_eq!(host.call(Stage::Request, unknown, &[]).await["status"], 403);
-    host.member["enabled"] = json!(false);
     assert_eq!(
-        host.call(Stage::Request, request(&[]), &[]).await["status"],
-        403
+        host.call(Stage::Request, unknown, &[]).await["fault"]["code"],
+        "rejected"
     );
-    host.member = member();
-    host.member["billing_pending"] = json!([{"pool_id":"a"}]);
-    assert_eq!(
-        host.call(Stage::Request, request(&[]), &[]).await["status"],
-        403
-    );
-    host.member["billing_pending"] = json!([{"pool_id":"elsewhere"}]);
-    assert_eq!(
-        host.call(Stage::Request, request(&[]), &[]).await["response"],
-        "passed"
-    );
-    host.offline = true;
-    assert_eq!(
-        host.call(Stage::Request, request(&[]), &[]).await["status"],
-        503
-    );
+    for name in ["x-fleet-line", "session_id", "conversation_id"] {
+        let headers = [h(name, "a"), h(name, "b")];
+        let result = host.call(Stage::Request, request(&[]), &headers).await;
+        assert_eq!(result["fault"]["code"], "rejected");
+    }
 }
 
 #[tokio::test]
@@ -863,7 +881,10 @@ async fn settings_must_be_an_object() {
     for v in [Value::Null, json!(1), json!([])] {
         let mut req = request(&[]);
         req["settings"] = v;
-        assert_eq!(host.call(Stage::Request, req, &[]).await["status"], 503);
+        assert_eq!(
+            host.call(Stage::Request, req, &[]).await["fault"]["code"],
+            "capacity"
+        );
         assert!(host.next.is_none());
     }
 }
@@ -1362,7 +1383,7 @@ async fn management_overview() {
     );
     assert_eq!(
         body["alerts"],
-        json!({"unmanaged_key_count":1,"unbound_group_count":2,"billing_pending_count":1,"deleted_member_count":1})
+        json!({"unmanaged_key_count":1,"unbound_group_count":2,"billing_pending_count":0,"deleted_member_count":1})
     );
 }
 
@@ -1407,45 +1428,26 @@ async fn legacy_policy_is_read_without_mutation_and_normalized_on_save() {
 }
 
 #[tokio::test]
-async fn unavailable_cost_pauses_until_billing_post_releases_hold() {
+async fn unpriced_successes_are_nonblocking_and_clear_after_pricing() {
     let mut host = Host::start().await;
-    host.member["pool_allocations"] = json!([]);
-    host.member["provider_policies"] =
-        json!({"p":{"primary_pool_id":"b","share_percent":0,"is_owner":true}});
-    host.member["budget_subject"] = json!("legacy-budget");
+    host.records.insert(
+        ("ledgers".into(), "index".into()),
+        (json!({"pools":["a","b","c"],"members":["k"]}), 1),
+    );
     let at = crate::handlers::now_ms() - 600;
+    for (id, time) in [("first", at - 2), ("second", at - 1)] {
+        let event = json!({"event":"request_completed","data":{"event_id":id,"request_id":id,
+            "config_revision":1,"operation":"responses","client_key_id":"k","account_id":"one",
+            "provider":"p","completed_at_ms":time,"requested_model":"main","upstream_model":"codex-auto-review",
+            "terminal":{"outcome":"succeeded","send_state":"sent","attempt_count":1},
+            "usage":{"cost":{"source":"unavailable","status":"unknown"}}}});
+        host.call(Stage::Observation, event, &[]).await;
+    }
     host.scans.push(json!({"kind":"record","value":{"id":"unknown","routing_group_refs":[],"recovered":false,"request_counted":true,"usage_counted":true,
         "data":{"client_key_ref":"k","account_ref":"two","provider":"p","operation":"responses","protocol":"openai","endpoint":"responses",
         "client_transport":"http","started_at_ms":at-10,"completed_at_ms":at,"outcome":"succeeded","tokens":{},
-        "cost":{"kind":"unavailable"}}}}));
+        "requested_model":"new","cost":{"kind":"unavailable"}}}}));
     host.call(Stage::Maintenance, json!({}), &[]).await;
-    let hold = json!({"pool_id":"b","request_id":"unknown"});
-    let pending = &host.records[&("members".into(), "k".into())].0;
-    assert_eq!(pending["is_owner"], true);
-    assert_eq!(
-        pending["pool_allocations"],
-        json!([{"pool_id":"b","share_percent":0.}])
-    );
-    assert!(pending.get("provider_policies").is_none());
-    assert_eq!(
-        host.records[&("members".into(), "k".into())].0["billing_pending"],
-        json!([hold])
-    );
-    assert_eq!(
-        host.call(Stage::Request, request(&[]), &[]).await["status"],
-        403
-    );
-    let mut edit = json!({"request":{"method":"POST","path":"api/billing","query":"","content_type":"application/json"},
-        "edit":{"id":"k","version":2,"value":{"rows":[]}}});
-    assert_eq!(
-        host.call(Stage::Management, edit.clone(), &[]).await["status"],
-        400
-    );
-    edit["edit"]["value"] = json!({"release":hold});
-    assert_eq!(host.call(Stage::Management, edit, &[]).await["status"], 200);
-    let released = &host.records[&("members".into(), "k".into())].0;
-    assert_eq!(released["budget_subject"], "legacy-budget");
-    assert_eq!(released["billing_pending"], json!([]));
     assert_eq!(
         host.call(Stage::Request, request(&[]), &[]).await["response"],
         "passed"
@@ -1455,4 +1457,102 @@ async fn unavailable_cost_pauses_until_billing_post_releases_hold() {
             .await["decision"],
         "delegate_filtered"
     );
+    let req = json!({"request":{"method":"GET","path":"api/overview","query":""}});
+    host.call(Stage::Management, req.clone(), &[]).await;
+    let body: Value = serde_json::from_slice(&host.response).unwrap();
+    assert_eq!(body["alerts"]["billing_pending_count"], 3);
+    assert_eq!(body["member_balances"]["k"]["unpriced_count"], 3);
+    assert_eq!(
+        body["unpriced_alerts"],
+        json!([
+            {"member_id":"k","member_name":"test","pool_id":"b","pool_name":"乙","model":"new",
+                "count":1,"last_at_ms":at,"sample_request_id":"unknown"},
+            {"member_id":"k","member_name":"test","pool_id":"a","pool_name":"甲","model":"codex-auto-review",
+                "count":2,"last_at_ms":at-1,"sample_request_id":"second"}
+        ])
+    );
+    host.scans[0]["value"]["data"]["cost"] =
+        json!({"kind":"known","source":"calculated","amount":"3","currency":"USD"});
+    host.call(Stage::Maintenance, json!({}), &[]).await;
+    host.call(Stage::Management, req, &[]).await;
+    let body: Value = serde_json::from_slice(&host.response).unwrap();
+    assert_eq!(body["alerts"]["billing_pending_count"], 2);
+    assert_eq!(body["member_balances"]["k"]["unpriced_count"], 2);
+    assert_eq!(body["unpriced_alerts"].as_array().unwrap().len(), 1);
+    assert_eq!(body["unpriced_alerts"][0]["pool_id"], "a");
+    assert!(!host.records.contains_key(&("members".into(), "k".into())));
+    assert_eq!(host.member["version"], 1);
+}
+
+#[tokio::test]
+async fn unsuccessful_requests_only_record_known_costs() {
+    let mut host = Host::start().await;
+    for outcome in ["cancelled", "incomplete", "failed"] {
+        let mut event = json!({"event":"request_completed","data":{"event_id":outcome,"request_id":outcome,
+            "config_revision":1,"operation":"responses","client_key_id":"k","account_id":"one",
+            "provider":"p","completed_at_ms":host.at,"upstream_model":"main",
+            "terminal":{"outcome":outcome,"send_state":"sent","attempt_count":1},
+            "usage":{"total_tokens":42,"cost":{"source":"unavailable","status":"unknown"}}}});
+        host.call(Stage::Observation, event.clone(), &[]).await;
+        assert!(
+            host.records
+                .values()
+                .all(|(v, _)| v["entries"].get(outcome).is_none())
+        );
+        event["data"]["usage"]["cost"] =
+            json!({"source":"calculated","status":"known","total":{"amount":"2","currency":"USD"}});
+        host.call(Stage::Observation, event, &[]).await;
+        let entry = &host.records.values().next().unwrap().0["entries"][outcome];
+        assert_eq!(entry["usd"], 2.);
+        assert!(entry.get("model").is_none());
+    }
+}
+
+#[tokio::test]
+async fn legacy_billing_is_nonblocking_and_only_matching_releases_write() {
+    let mut host = Host::start().await;
+    host.member["pool_allocations"] = json!([]);
+    host.member["provider_policies"] =
+        json!({"p":{"primary_pool_id":"b","share_percent":0,"is_owner":true}});
+    host.member["budget_subject"] = json!("legacy-budget");
+    let hold = json!({"pool_id":"b","request_id":"unknown"});
+    host.member["billing_pending"] = json!([hold]);
+    assert_eq!(
+        host.call(Stage::Request, request(&[]), &[]).await["response"],
+        "passed"
+    );
+    assert_eq!(
+        host.call(Stage::Scheduling, json!(schedule_request()), &[])
+            .await["decision"],
+        "delegate_filtered"
+    );
+    let mut edit = json!({"request":{"method":"POST","path":"api/billing","query":"","content_type":"application/json"},
+        "edit":{"id":"k","version":1,"value":{"rows":[]}}});
+    assert_eq!(
+        host.call(Stage::Management, edit.clone(), &[]).await["status"],
+        400
+    );
+    edit["edit"]["value"] = json!({"release":{"pool_id":"b","request_id":"other"}});
+    assert_eq!(
+        host.call(Stage::Management, edit.clone(), &[]).await["status"],
+        400
+    );
+    assert!(
+        !host
+            .records
+            .keys()
+            .any(|(ns, _)| ns == "members" || ns == "audit")
+    );
+    edit["edit"]["value"] = json!({"release":hold});
+    assert_eq!(host.call(Stage::Management, edit, &[]).await["status"], 200);
+    let released = &host.records[&("members".into(), "k".into())].0;
+    assert_eq!(released["version"], 2);
+    assert_eq!(released["is_owner"], true);
+    assert_eq!(
+        released["pool_allocations"],
+        json!([{"pool_id":"b","share_percent":0.}])
+    );
+    assert!(released.get("provider_policies").is_none());
+    assert_eq!(released["budget_subject"], "legacy-budget");
+    assert_eq!(released["billing_pending"], json!([]));
 }

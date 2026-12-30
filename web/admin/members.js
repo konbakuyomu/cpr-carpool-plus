@@ -97,20 +97,17 @@ function removeMember(id, m) {
 }
 
 function pendingDialog() {
-  modal('待结算', form => {
-    const body = grid(form, ['成员','拼车池','请求','操作'])
-    for (const [id,m] of entries(data.members)) {
-      for (const hold of m.billing_pending) {
-        const tr = el(body, 'tr')
-        el(tr, 'td', m.display_name)
-        el(tr, 'td', data.overview.pool_stats[hold.pool_id]?.display_name ?? hold.pool_id)
-        el(tr, 'td', hold.request_id ?? '—', 'num')
-        btn(el(tr, 'td'), '解除暂停', async () => {
-          await api('billing', {id, version: m.version, value: {release: hold}})
-          $('dialog').close()
-          await load()
-        })
-      }
+  modal('近 7 天未计价提醒', form => {
+    el(form, 'p', '不阻断正常请求，请在 CPR「系统设置 → 模型定价」补充对应模型价格')
+    const body = grid(form, ['成员','拼车池','模型','次数','最近时间','示例请求'])
+    for (const alert of data.overview.unpriced_alerts) {
+      const tr = el(body, 'tr')
+      el(tr, 'td', alert.member_name)
+      el(tr, 'td', alert.pool_name)
+      el(tr, 'td', alert.model ?? '—')
+      el(tr, 'td', alert.count, 'num')
+      el(tr, 'td', date(alert.last_at_ms))
+      el(tr, 'td', alert.sample_request_id, 'num')
     }
   })
 }
@@ -145,7 +142,7 @@ function membersView() {
   if (Object.values(alerts).some(n => n > 0)) {
     const strip = el(panel, 'div', null, 'row alerts')
     for (const [count, label, action] of [
-      [alerts.billing_pending_count, '待结算', pendingDialog],
+      [alerts.billing_pending_count, '未计价', pendingDialog],
       [alerts.deleted_member_count, '已删成员', () => reveal('.deleted')],
       [alerts.unmanaged_key_count, '待配置', () => reveal('.unmanaged')],
       [alerts.unbound_group_count, '待纳管分组', () => switchTab(1)]
@@ -210,7 +207,7 @@ function membersView() {
         pill(status, m.enabled ? '启用' : '禁用', m.enabled ? 'good' : '')
         if (!host.host_enabled) pill(status, 'CPR 已停用')
       }
-      if (m.billing_pending.length) btn(status, '待结算', pendingDialog, 'pill error')
+      if (host.unpriced_count > 0) btn(status, '未计价 · ' + host.unpriced_count, pendingDialog, 'pill warn')
     }
     if (!body.children.length) el(el(body, 'tr'), 'td', '暂无匹配成员').colSpan = 5
   }

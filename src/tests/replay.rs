@@ -31,6 +31,7 @@ fn completed(id: &str, usd: Option<f64>) -> Completion<'_> {
         account: "one",
         at: 2,
         usd,
+        model: None,
     }
 }
 
@@ -51,13 +52,59 @@ async fn prorate_external_and_reset() {
             sample(4, 6., WEEK),
             sample(WEEK + 1, 0., WEEK * 2),
         ],
-        &[("x", &rows[0]), ("y", &rows[1])],
+        &[("x", &rows[0].1), ("y", &rows[1].1)],
     );
     assert_eq!(cycles.len(), 2);
     assert_eq!(cycles[0].attributed["x"], 3.);
     assert_eq!(cycles[0].attributed["y"], 1.);
     assert_eq!(cycles[0].unattributed_external, 2.);
     assert!(cycles[1].attributed.is_empty());
+}
+
+#[tokio::test]
+async fn mixed_tick_is_unattributed_and_skipped_by_capacity_samples() {
+    let store = policies().await;
+    for (id, at, usd) in [
+        ("a", 2, Some(1.)),
+        ("b", 3, Some(1.)),
+        ("c", 4, Some(10.)),
+        ("d", 4, None),
+        ("e", 5, Some(1.)),
+        ("f", 6, Some(1.)),
+    ] {
+        ledger::settle(
+            &store,
+            Completion {
+                at,
+                ..completed(id, usd)
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let rows = ledger::recent(&store, "k", "p", 6).await.unwrap();
+    let charges: Vec<_> = rows
+        .iter()
+        .map(|(id, x)| (if id == "d" { "y" } else { "x" }, x))
+        .collect();
+    let (history, samples) = cycles(
+        vec![
+            sample(1, 0., WEEK),
+            sample(2, 1., WEEK),
+            sample(3, 2., WEEK),
+            sample(4, 6., WEEK),
+            sample(5, 7., WEEK),
+            sample(6, 8., WEEK),
+        ],
+        &charges,
+    );
+    let cycle = &history[0];
+    assert_eq!((cycle.used, cycle.last_tick), (8., 6));
+    assert_eq!(cycle.unattributed_external, 4.);
+    assert_eq!(cycle.attributed.len(), 1);
+    assert_eq!(cycle.attributed["x"], 4.);
+    assert_eq!(samples.len(), 1);
+    assert_eq!((samples[0].at, samples[0].usd), (6, 100.));
 }
 
 #[test]
@@ -232,7 +279,7 @@ async fn member_write_validates_pool_allocations() {
 }
 
 #[tokio::test]
-async fn unpriced_models_pass_but_pending_blocks_until_admin_release() {
+async fn unpriced_models_pass_and_pricing_is_one_way_by_id_or_event() {
     let store = policies().await;
     let cache = DecisionCache::default();
     cache.insert("r".into(), context());
@@ -244,36 +291,43 @@ async fn unpriced_models_pass_but_pending_blocks_until_admin_release() {
             excluding(&["one", "three", "other"])
         );
     }
-    ledger::settle(&store, completed("unknown", None))
+    for id in ["first", "second"] {
+        ledger::settle(
+            &store,
+            Completion {
+                model: Some("new"),
+                ..completed(id, None)
+            },
+        )
         .await
         .unwrap();
-    assert_eq!(decide(&store, &cache, &req).await, Decision::Reject);
-    let release = |version| Edit {
-        id: "k".into(),
-        version,
-        value: json!({"release":{"pool_id":"a","request_id":"unknown"}}),
-    };
-    assert_eq!(
-        management::write(&store, "billing", release(1), 3)
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::Conflict
-    );
-    management::write(&store, "billing", release(2), 3)
-        .await
-        .unwrap();
-    ledger::settle(&store, completed("unknown", None))
-        .await
-        .unwrap();
+    }
     assert_ne!(decide(&store, &cache, &req).await, Decision::Reject);
-    assert!(
-        store
-            .get::<serde_json::Value>("audit", "0")
-            .await
-            .unwrap()
-            .is_some()
-    );
+    for entry in [
+        Completion {
+            event: None,
+            ..completed("first", Some(2.))
+        },
+        Completion {
+            id: "other",
+            ..completed("second", Some(3.))
+        },
+        completed("first", None),
+        completed("second", Some(9.)),
+    ] {
+        ledger::settle(&store, entry).await.unwrap();
+    }
+    let rows = ledger::recent(&store, "k", "p", 10).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].1.usd, Some(2.));
+    assert_eq!(rows[1].1.usd, Some(3.));
+    assert!(rows.iter().all(|(_, x)| x.model.is_none()));
+    let (member, rev) = store
+        .read::<serde_json::Value>("members", "k")
+        .await
+        .unwrap();
+    assert_eq!(member.unwrap(), super::member());
+    assert_eq!(rev, Some(1));
 }
 
 #[tokio::test]

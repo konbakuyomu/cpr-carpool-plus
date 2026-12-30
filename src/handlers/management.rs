@@ -156,10 +156,17 @@ pub async fn write(
         )
         .map_err(invalid)?;
         member.normalize();
+        let before = member.billing_pending.len();
         member.billing_pending.retain(|p| {
             p.pool_id != release["pool_id"]
                 || p.request_id.as_deref() != release["request_id"].as_str()
         });
+        if member.billing_pending.len() == before {
+            return Err(PluginFault::new(
+                ErrorCode::InvalidInput,
+                "未找到待清理记录",
+            ));
+        }
         v = json!(member);
     } else if ns == "members" {
         v["billing_pending"] = old
@@ -426,12 +433,13 @@ async fn overview(host: &HostClient, index: &Index, now: i64) -> Result<Value, P
     }
     let mut balances = json!({});
     let mut pending = 0;
+    let mut unpriced_alerts = vec![];
     let mut deleted = 0;
     for id in &index.members {
         let Some(member) = host.get::<MemberPolicy>("members", id).await? else {
             continue;
         };
-        pending += member.billing_pending.len();
+        let mut seen = BTreeSet::new();
         let live = live_keys.get(id.as_str());
         if live.is_none() {
             deleted += 1;
@@ -449,6 +457,30 @@ async fn overview(host: &HostClient, index: &Index, now: i64) -> Result<Value, P
                 .await?;
             let mut row = balance_fields(&balance);
             let stat = &mut stats[pool_id];
+            let mut unpriced = BTreeMap::new();
+            for (request_id, charge) in &view.usage {
+                if charge.usd.is_none()
+                    && charge.pool == *pool_id
+                    && pool.account_epochs.get(&charge.account) == Some(&charge.epoch)
+                    && seen.insert((&pool.provider_id, request_id.clone()))
+                {
+                    let (count, last, sample) = unpriced
+                        .entry(&charge.model)
+                        .or_insert((0usize, charge.at, request_id));
+                    *count += 1;
+                    if charge.at > *last {
+                        *last = charge.at;
+                        *sample = request_id;
+                    }
+                }
+            }
+            for (model, (count, last, sample)) in unpriced {
+                unpriced_alerts.push(json!({
+                    "member_id":id,"member_name":member.display_name,
+                    "pool_id":pool_id,"pool_name":stat["display_name"],"model":model,
+                    "count":count,"last_at_ms":last,"sample_request_id":sample
+                }));
+            }
             row["pool_id"] = json!(pool_id);
             row["pool_name"] = stat["display_name"].clone();
             row["provider_id"] = json!(pool.provider_id);
@@ -474,11 +506,13 @@ async fn overview(host: &HostClient, index: &Index, now: i64) -> Result<Value, P
                 }
             }
         }
-        balances[id] = json!({"display_name":member.display_name,"pools":rows,
+        pending += seen.len();
+        balances[id] = json!({"display_name":member.display_name,"pools":rows,"unpriced_count":seen.len(),
             "host_exists":live.is_some(),"host_name":live.map(|k|&k["name"]),
             "host_enabled":live.map(|k|&k["enabled"]),"host_groups":live.map(|k|&k["groups"])
         });
     }
+    unpriced_alerts.sort_by_key(|a| std::cmp::Reverse(a["last_at_ms"].as_i64().unwrap()));
     let unmanaged: Vec<_> = all_keys
         .iter()
         .filter(|k| balances.get(k["id"].as_str().unwrap()).is_none())
@@ -490,6 +524,7 @@ async fn overview(host: &HostClient, index: &Index, now: i64) -> Result<Value, P
     Ok(json!({
         "ledgers":ledgers,"holds":holds.len(),"pools":index.pools.len(),"members":index.members.len(),
         "pool_stats":stats,"member_balances":balances,"unbound_groups":unbound,"unmanaged_keys":unmanaged,
+        "unpriced_alerts":unpriced_alerts,
         "alerts":{"billing_pending_count":pending,"deleted_member_count":deleted,
             "unmanaged_key_count":unmanaged.len(),"unbound_group_count":unbound.len()}
     }))

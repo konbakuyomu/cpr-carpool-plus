@@ -68,13 +68,21 @@ pub fn cycles(
             continue;
         }
         let mut costs = BTreeMap::<&str, f64>::new();
+        let mut unpriced = false;
         for &(member, x) in charges {
-            if x.at > c.last_tick
-                && x.at <= at
-                && let Some(usd) = x.usd
-            {
+            if x.at > c.last_tick && x.at <= at {
+                let Some(usd) = x.usd else {
+                    unpriced = true;
+                    break;
+                };
                 *costs.entry(member).or_default() += usd;
             }
+        }
+        c.used = s.used_percent;
+        c.last_tick = at;
+        if unpriced {
+            c.unattributed_external += delta;
+            continue;
         }
         let total: f64 = costs.values().sum();
         if total > 0. {
@@ -84,8 +92,6 @@ pub fn cycles(
         } else {
             c.unattributed_external += delta;
         }
-        c.used = s.used_percent;
-        c.last_tick = at;
         ticks.push((delta, total));
         if ticks.len() >= 4 {
             let last = &ticks[ticks.len() - 3..];

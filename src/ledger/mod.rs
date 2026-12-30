@@ -1,6 +1,6 @@
 pub mod cycle;
 pub mod reconcile;
-use crate::domain::{MemberPolicy, MeteringMode, PendingBillingHold, PolicyStore, Pool};
+use crate::domain::{MemberPolicy, MeteringMode, PolicyStore, Pool};
 use cycle::Cycle;
 use gateway_plugin_sdk::{
     PluginFault,
@@ -21,6 +21,8 @@ pub struct Charge {
     event: Option<String>,
     pub at: i64,
     pub usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub account: String,
     pub pool: String,
     pub epoch: String,
@@ -61,7 +63,7 @@ pub async fn recent(
     member: &str,
     provider: &str,
     now: i64,
-) -> Result<Vec<Charge>, PluginFault> {
+) -> Result<Vec<(String, Charge)>, PluginFault> {
     let mut usage = vec![];
     for day in (now - WEEK) / DAY..=now / DAY {
         if let Some(j) = store
@@ -71,8 +73,8 @@ pub async fn recent(
         {
             usage.extend(
                 j.entries
-                    .into_values()
-                    .filter(|x| x.at > now - WEEK && x.at <= now),
+                    .into_iter()
+                    .filter(|(_, x)| x.at > now - WEEK && x.at <= now),
             );
         }
     }
@@ -87,6 +89,7 @@ pub struct Completion<'a> {
     pub account: &'a str,
     pub at: i64,
     pub usd: Option<f64>,
+    pub model: Option<&'a str>,
 }
 
 fn money(amount: &str, currency: &str) -> Option<f64> {
@@ -97,22 +100,20 @@ fn money(amount: &str, currency: &str) -> Option<f64> {
 }
 
 pub async fn observe(store: &impl PolicyStore, e: &RequestCompleted) -> Result<(), PluginFault> {
+    let usd = e
+        .usage
+        .cost
+        .as_ref()
+        .filter(|c| {
+            c.status == RequestCostStatus::Known && c.source != RequestCostSource::Unavailable
+        })
+        .and_then(|c| c.total.as_ref())
+        .and_then(|m| money(&m.amount, &m.currency));
     if let (Some(member), Some(provider), Some(account)) =
         (&e.client_key_id, &e.provider, &e.account_id)
         && e.terminal.outcome != RequestOutcome::Rejected
-        && (e.terminal.outcome == RequestOutcome::Succeeded
-            || e.usage.total_tokens.is_some_and(|n| n > 0)
-            || e.usage.cost.as_ref().is_some_and(|c| c.total.is_some()))
+        && (e.terminal.outcome == RequestOutcome::Succeeded || usd.is_some())
     {
-        let usd = e
-            .usage
-            .cost
-            .as_ref()
-            .filter(|c| {
-                c.status == RequestCostStatus::Known && c.source != RequestCostSource::Unavailable
-            })
-            .and_then(|c| c.total.as_ref())
-            .and_then(|m| money(&m.amount, &m.currency));
         settle(
             store,
             Completion {
@@ -123,6 +124,7 @@ pub async fn observe(store: &impl PolicyStore, e: &RequestCompleted) -> Result<(
                 account,
                 at: e.completed_at_ms as i64,
                 usd,
+                model: e.upstream_model.as_deref().or(e.requested_model.as_deref()),
             },
         )
         .await?;
@@ -154,6 +156,7 @@ pub async fn replay(store: &impl PolicyStore, row: &UsageRecordFact) -> Result<(
                 account,
                 at,
                 usd,
+                model: d.model.as_deref().or(d.requested_model.as_deref()),
             },
         )
         .await?;
@@ -173,17 +176,23 @@ pub async fn settle(store: &impl PolicyStore, x: Completion<'_>) -> Result<(), P
         day,
         ..Journal::default()
     });
-    if journal.entries.contains_key(x.id)
-        || x.event.is_some()
-            && journal
-                .entries
-                .values()
-                .any(|v| v.event.as_deref() == x.event)
-    {
+    let existing = match journal.entries.get_mut(x.id) {
+        Some(entry) => Some(entry),
+        None if x.event.is_some() => journal
+            .entries
+            .values_mut()
+            .find(|v| v.event.as_deref() == x.event),
+        None => None,
+    };
+    if let Some(entry) = existing {
+        if entry.usd.is_none() && x.usd.is_some() {
+            entry.usd = x.usd;
+            entry.model = None;
+            store.save("ledgers", &key, &journal, version).await?;
+        }
         return Ok(());
     }
-    let (member, rev) = store.read::<MemberPolicy>("members", x.member).await?;
-    let Some(mut member) = member else {
+    let Some(member) = store.get::<MemberPolicy>("members", x.member).await? else {
         return Ok(());
     };
     let mut matched = None;
@@ -207,26 +216,13 @@ pub async fn settle(store: &impl PolicyStore, x: Completion<'_>) -> Result<(), P
     {
         return Ok(());
     }
-    if x.usd.is_none()
-        && !member
-            .billing_pending
-            .iter()
-            .any(|h| h.request_id.as_deref() == Some(x.id))
-    {
-        member.normalize();
-        member.billing_pending.push(PendingBillingHold {
-            pool_id: pool.clone(),
-            request_id: Some(x.id.into()),
-        });
-        member.version += 1;
-        store.save("members", x.member, &member, rev).await?;
-    }
     journal.entries.insert(
         x.id.into(),
         Charge {
             event: x.event.map(str::to_owned),
             at: x.at,
             usd: x.usd,
+            model: x.model.filter(|_| x.usd.is_none()).map(str::to_owned),
             account: x.account.into(),
             pool,
             epoch,
@@ -269,7 +265,7 @@ pub struct View<'a> {
     pub is_owner: bool,
     pub provider: &'a str,
     pub now: i64,
-    pub usage: Vec<Charge>,
+    pub usage: Vec<(String, Charge)>,
     pub holds: Holds,
 }
 impl<'a> View<'a> {
@@ -320,6 +316,7 @@ impl<'a> View<'a> {
             let costs = self
                 .usage
                 .iter()
+                .map(|(_, x)| x)
                 .filter(|x| x.account == *account && x.epoch == *epoch && x.pool == id);
             if matches!(pool.metering_mode, MeteringMode::QuotaPercent) {
                 let tick = current.as_ref().map_or(self.now - WEEK, |c| {
