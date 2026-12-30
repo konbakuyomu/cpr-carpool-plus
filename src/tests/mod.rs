@@ -34,7 +34,7 @@ fn manifest_and_builder() {
     assert_eq!(mw.output_formats, mw.input_formats);
     assert_eq!(mw.omit_body_at, [Stage::Request].into());
     assert!(manifest.secret_fields.contains("edgeAuthSecret"));
-    assert_eq!(manifest.state.len(), 8);
+    assert_eq!(manifest.state.len(), 9);
     for state in &manifest.state {
         assert!(state.maximum_records <= 10_000);
         assert!(state.maximum_bytes <= 16_777_216);
