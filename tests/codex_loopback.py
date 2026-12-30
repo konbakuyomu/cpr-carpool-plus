@@ -90,8 +90,15 @@ def exercise(opts,rows,model,route,ws):
         assert raw["model"]==model and defs
         if grok: assert any(t.get("name")=="apply_patch" for t in defs)
         body=convert(adapter,{"request":raw}) if grok else raw
+        requests[-1].update(include=raw.get("include"),upstream_include=body.get("include"),
+                            fields=sorted(raw))
+        if opts.output_token_replay:
+            assert "output.encrypted_content" in raw.get("include",[]), "fixture did not exercise output token replay"
+            assert "reasoning.encrypted_content" in raw["include"]
         names=[t.get("name","") for t in body.get("tools",[])]
         if grok:
+            assert "output.encrypted_content" not in body.get("include",[]), 'Argument not supported: "output.encrypted_content" in "include" field'
+            assert body.get("include",[]) == [v for v in raw.get("include",[]) if v!="output.encrypted_content"]
             assert all(t["type"] not in ("custom","namespace","tool_search") for t in body["tools"])
             assert all(v["type"] not in ("custom_tool_call","custom_tool_call_output","tool_search_output","tool_search_call")
                        and "namespace" not in v for v in body["input"])
@@ -181,15 +188,17 @@ def exercise(opts,rows,model,route,ws):
         assert selection.netloc=="main.example" and selection.path=="/v1/models" and selection.query=="carpool_models="+model
         catalog=catalog.split("?")[0]+"?"+selection.query
         effort=card["model_reasoning_effort"]
+    provider_name="OpenAI" if opts.output_token_replay else "Fixture"
     conf=f'''cli_auth_credentials_store="file"
 analytics.enabled=false
 check_for_update_on_startup=false
 feedback.enabled=false
+features.output_token_replay={str(opts.output_token_replay).lower()}
 model_provider="custom"
 model="{model}"
 model_reasoning_effort="{effort}"
 [model_providers.custom]
-name="Fixture"
+name="{provider_name}"
 base_url="{base}"
 model_catalog_url="{catalog}"
 wire_api="responses"
@@ -258,6 +267,8 @@ def main():
     for name in ["wire","codex","catalog","output"]:parser.add_argument("--"+name,required=True)
     parser.add_argument("--model",default=None)
     parser.add_argument("--rendered",default=None)
+    parser.add_argument("--output-token-replay",action="store_true",
+                        help="Use an OpenAI-named loopback provider with Codex output token replay enabled")
     opts=parser.parse_args()
     opts.wire=str(pathlib.Path(opts.wire).resolve(strict=True))
     rows=json.loads(pathlib.Path(opts.catalog).read_bytes())["models"]

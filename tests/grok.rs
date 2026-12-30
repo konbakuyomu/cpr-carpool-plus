@@ -2,6 +2,46 @@ use cpr_carpool_plus::grok::{adapt, supported};
 use serde_json::{Value, json};
 
 #[test]
+fn codex_output_include_is_unsupported_by_xai() {
+    let mut body = json!({"include":["output.encrypted_content"]});
+    adapt(&mut body).unwrap();
+    assert!(
+        body.get("include").is_none(),
+        "Argument not supported: \"output.encrypted_content\" in \"include\" field"
+    );
+}
+
+#[test]
+fn codex_output_include_filter_preserves_other_options_and_history() {
+    let mut body = json!({
+        "include":["output.encrypted_content","reasoning.encrypted_content","native.future","output.encrypted_content"],
+        "input":[{"type":"reasoning","encrypted_content":"opaque"},{"type":"message","content":"output.encrypted_content"}],
+        "store":false, "previous_response_id":"response", "tools":[patch()]
+    });
+    let original = body.clone();
+    adapt(&mut body).unwrap();
+    assert_eq!(
+        body["include"],
+        json!(["reasoning.encrypted_content", "native.future"])
+    );
+    for key in ["input", "store", "previous_response_id"] {
+        assert_eq!(body[key], original[key]);
+    }
+    assert_eq!(body["tools"][0]["type"], "function");
+    for input in [
+        json!({}),
+        json!({"include":[]}),
+        json!({"include":null}),
+        json!({"include":["reasoning.encrypted_content"]}),
+        json!({"include":"output.encrypted_content"}),
+    ] {
+        let mut body = input.clone();
+        adapt(&mut body).unwrap();
+        assert_eq!(body, input);
+    }
+}
+
+#[test]
 fn cached_web_cannot_become_live_search() {
     let cached = json!({"type":"web_search","external_web_access":false});
     let mut only = json!({"tools":[cached]});

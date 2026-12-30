@@ -29,7 +29,9 @@
 
 ## Grok 工具与模型能力
 
-使用 v0.8.1 或更新版本。v0.8.0 在 CPR 3.70.0 中可能因推理摘要索引缺失而中断，已撤出稳定发布。在同一启用实例上保留原有四个绑定，另外绑定 `carpool.carpool-plus.middleware` 的 `attempt` 阶段，失败策略 `reject`，供应商 `xai`，模型范围为 `grok-4.5`、`grok-4.6`、`grok-4.7` 和 `grok-4.7-build-fast`。必须保留 `request`。只在 `request` 省略正文。只更新软件包而不挂载新阶段，工具适配不会运行。
+使用 v0.8.2 或更新版本。v0.8.1 会将 Codex 输出回放选项 `output.encrypted_content` 传给 xAI，导致部分桌面请求返回 400。v0.8.0 还可能因推理摘要索引缺失而中断，已撤出稳定发布。
+
+在同一启用实例上保留原有四个绑定，另外绑定 `carpool.carpool-plus.middleware` 的 `attempt` 阶段，失败策略 `reject`，供应商 `xai`，模型范围为 `grok-4.5`、`grok-4.6`、`grok-4.7` 和 `grok-4.7-build-fast`。必须保留 `request`。只在 `request` 省略正文。只更新软件包而不挂载新阶段，工具适配不会运行。
 
 后台「模型能力」显示已采集的 CPR 目录、按线路生效的数值和验证状态。成员查询目录时触发同步。管理员可以缩小 Grok 窗口、调整压缩阈值和默认推理档、关闭专用补丁或工具搜索，点「全部恢复自动」后保存即可取消该线路覆盖。改动影响后续目录读取，不能用作请求级权限控制。详细行为和回退方法见[验证说明](docs/grok-codex.md)。
 

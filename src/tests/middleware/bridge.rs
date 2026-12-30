@@ -38,7 +38,9 @@ async fn send(
         params["provider"] = json!(provider);
         params["account_id"] = json!(account);
         params["settings"] = Value::Null;
-        payload=serde_json::to_vec(&json!({"model":model,"input":[],"tools":[{"type":"custom","name":"apply_patch"},{"type":"web_search","external_web_access":false}]})).unwrap();
+        payload=serde_json::to_vec(&json!({"model":model,"input":[],
+            "include":["reasoning.encrypted_content","output.encrypted_content"],
+            "tools":[{"type":"custom","name":"apply_patch"},{"type":"web_search","external_web_access":false}]})).unwrap();
     }
     write_frame(
         &mut host.io,
@@ -134,6 +136,7 @@ async fn round(transport: &str, model: &str, provider: &str) {
                 if grok {
                     assert_eq!(params["body"], "replace");
                     let body: Value = serde_json::from_slice(&frame.payload).unwrap();
+                    assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
                     assert_eq!(body["tools"].as_array().unwrap().len(), 1);
                     assert_eq!(body["tools"][0]["type"], "function");
                     alias = body["tools"][0]["name"].clone();
@@ -214,7 +217,9 @@ async fn round(transport: &str, model: &str, provider: &str) {
 async fn sdk_real_mounts_preserve_gpt_restore_grok_and_do_not_reauthorize_retries() {
     tokio::time::timeout(std::time::Duration::from_secs(6), async {
         for transport in ["http_sse", "web_socket", "http_json"] {
-            round(transport, "grok-4.7-build-fast", "xai").await;
+            for model in cpr_carpool_plus::grok::MODELS {
+                round(transport, model, "xai").await;
+            }
             round(transport, "gpt-6.2-sol", "openai").await;
             round(transport, "grok-4.7", "openai").await;
         }

@@ -238,6 +238,16 @@ impl Tools {
 }
 
 pub fn adapt(body: &mut Value) -> Result<Decoder> {
+    // Codex output token replay is an optional response projection. xAI
+    // rejects it, but accepts reasoning.encrypted_content. Keep history intact.
+    if let Some(include) = body.get_mut("include").and_then(Value::as_array_mut)
+        && include.iter().any(|v| v == "output.encrypted_content")
+    {
+        include.retain(|v| v != "output.encrypted_content");
+        if include.is_empty() {
+            body.as_object_mut().unwrap().remove("include");
+        }
+    }
     let mut tools = Tools::default();
     if let Some(defs) = body["tools"].as_array() {
         for tool in defs {
