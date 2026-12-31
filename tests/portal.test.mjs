@@ -99,12 +99,17 @@ async function openPage(models, options = {}) {
 test('receipt distinguishes upstream quota, member budget and temporary holds', async () => {
   const pool = { pool_name: 'Pro', metering_mode: 'quota_percent', remaining_percent: 85.471,
     remaining_usd: 1509.419, allocated_usd: 1766, held_usd: 4.415,
-    weekly_used_percent: [11], ledger_stale: false }
+    weekly_used_percent: [11], ledger_stale: false, capacity_usd: 3532,
+    consumed_usd: 252.166, priced_usd: 251.28, pending_usd: 3.45 }
   const open = p => openPage([], { changed:{ ...receipt, providers:{ openai:[p] } } })
   const fresh = await open(pool)
   assert.match(fresh.labels(), /官方周额度.*已用 11%.*剩余 89%/)
   assert.match(fresh.labels(), /我的可用预算.*85\.5%.*\$1509\.42/)
   assert.match(fresh.labels(), /我的临时预留.*\$4\.42/)
+  assert.match(fresh.labels(), /我的周上限.*\$1766\.00/)
+  assert.match(fresh.labels(), /本周请求计价.*\$251\.28/)
+  assert.match(fresh.labels(), /额度折算已用.*\$252\.17/)
+  assert.match(fresh.labels(), /其中待对账.*\$3\.45/)
   assert.doesNotMatch(fresh.labels(), /对账延迟/)
   const stale = await open({ ...pool, weekly_used_percent:[0, null, 100], ledger_stale:true })
   assert.match(stale.labels(), /已用 0%.*暂无数据.*已用 100%/)
@@ -113,6 +118,28 @@ test('receipt distinguishes upstream quota, member budget and temporary holds', 
   const unlimited = await open({ pool_name:'Other', metering_mode:'unlimited', remaining_usd:null })
   assert.match(unlimited.labels(), /不限/)
   assert.doesNotMatch(unlimited.labels(), /官方周额度|临时预留|undefined|NaN/)
+})
+
+test('admin distinguishes pool capacity, shared remainder and member budget', () => {
+  function render(extra) {
+    const labels = []
+    const node = () => ({ append(){}, style:{ setProperty(){} }, set textContent(v){ labels.push(v) } })
+    const ctx = vm.createContext({ window:{}, document:{ querySelector:node, createElement:node },
+      requestAnimationFrame:fn=>fn(), tr:node(), pool:{ metering_mode:'quota_percent',
+        pool_name:'Pool', provider_id:'test', capacity_usd:2000, allocated_usd:500,
+        share_percent:25, remaining_usd:480, remaining_percent:96, consumed_usd:20,
+        priced_usd:19.5, pool_remaining_usd:1200, ...extra } })
+    for (const file of ['core','members']) {
+      vm.runInContext(readFileSync(new URL('../web/admin/' + file + '.js', import.meta.url),'utf8'),ctx)
+    }
+    vm.runInContext('poolBalance(tr, pool)',ctx)
+    return labels.join(' ')
+  }
+  assert.match(render({}), /可用.*\$480\.00.*周上限.*\$500\.00/)
+  const owner = render({ is_owner:true, remaining_usd:1200, remaining_percent:60, allocated_usd:2000 })
+  assert.match(owner, /池余量.*\$1200\.00.*整周估值.*\$2000\.00/)
+  assert.match(owner, /请求计价.*\$19\.50.*额度折算已用.*\$20\.00/)
+  assert.doesNotMatch(render({ metering_mode:'unlimited' }), /整周估值|周上限/)
 })
 
 test('Codex import includes the member catalog and preserves the selected route and key', async () => {

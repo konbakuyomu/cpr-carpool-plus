@@ -377,7 +377,9 @@ pub(super) fn balance_fields(balance: &Balance) -> Value {
     json!({
         "capacity_usd":balance.capacity_usd, "allocated_usd":balance.allocated_usd,
         "consumed_usd":balance.consumed_usd, "remaining_usd":balance.remaining_usd,
-        "remaining_percent":percent
+        "remaining_percent":percent, "priced_usd":balance.priced_usd,
+        "pending_usd":balance.pending_usd, "pool_remaining_usd":balance.pool_remaining_usd,
+        "held_usd":balance.held_usd
     })
 }
 

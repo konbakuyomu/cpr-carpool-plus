@@ -176,6 +176,8 @@ td { border-top: 1px dashed var(--rule); }
 .member + .member:not(:has(.name)) td { border-top-color: color-mix(in srgb, var(--rule) 55%, transparent); }
 .expanded { padding: 18px; }
 .amount .num { font-size: 15px; font-weight: 700; }
+.amount .meter + small { margin-top: 6px; }
+.amount small { font-variant-numeric: tabular-nums; line-height: 1.55; }
 .meter {
   height: 5px;
   margin-top: 6px;

@@ -239,6 +239,106 @@ async fn prorate_external_and_reset() {
 }
 
 #[tokio::test]
+async fn nonzero_baseline_reports_existing_cost_without_assigning_unknown_quota() {
+    let store = policies().await;
+    ledger::settle(&store, completed("a", Some(5.)))
+        .await
+        .unwrap();
+    let rows = ledger::recent(&store, "k", "p", 4).await.unwrap();
+    let (history, _) = cycles(vec![sample(3, 17., WEEK)], &[("k", &rows[0].1)]);
+    assert_eq!(history[0].priced_usd.as_ref().unwrap().get("k"), Some(&5.));
+    assert!(history[0].attributed.is_empty());
+    assert!(history[0].pending_usd.is_empty());
+}
+
+#[tokio::test]
+async fn opening_partial_percent_charges_only_priced_usage_and_keeps_pool_limit() {
+    let store = policies().await;
+    let pool = store.get::<Pool>("pools", "a").await.unwrap().unwrap();
+    for (id, at, usd) in [("a", 1, 1.), ("b", 2, 3.), ("c", 2, 2.), ("d", 3, 20.)] {
+        ledger::settle(
+            &store,
+            Completion {
+                at,
+                ..completed(id, Some(usd))
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let rows = ledger::recent(&store, "k", "p", 4).await.unwrap();
+    let charges: Vec<_> = rows
+        .iter()
+        .map(|(id, x)| (if id == "c" { "other" } else { "k" }, x))
+        .collect();
+    let (mut history, _) = cycles(
+        vec![
+            sample(1, 0., WEEK),
+            sample(2, 1., WEEK),
+            sample(3, 2., WEEK),
+        ],
+        &charges,
+    );
+    let c = &mut history[0];
+    c.apply_capacity(2000.);
+    store
+        .save("ledgers", "active.one.epoch", c, None)
+        .await
+        .unwrap();
+    let (view, _) = View::for_pool(&store, "k", &pool, false, 4).await.unwrap();
+    let balance = view.balance(&store, "a", &pool, 25.).await.unwrap();
+    assert!((balance.consumed_usd - 24.).abs() < 1e-8);
+    assert_eq!(balance.allocated_usd, Some(500.));
+    assert_eq!(balance.remaining_usd, Some(476.));
+    assert!((c.attributed["other"] - 0.1).abs() < 1e-8);
+    assert!((c.unattributed_external - 0.7).abs() < 1e-8);
+    assert_eq!(c.used, 2.);
+}
+
+#[tokio::test]
+async fn pool_deducts_shared_pending_but_member_only_pays_own_usage() {
+    let store = policies().await;
+    let pool = store.get::<Pool>("pools", "a").await.unwrap().unwrap();
+    for (id, at, usd) in [("a", 2, 2.), ("b", 3, 3.), ("c", 4, 1.)] {
+        ledger::settle(
+            &store,
+            Completion {
+                at,
+                ..completed(id, Some(usd))
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let rows = ledger::recent(&store, "k", "p", 4).await.unwrap();
+    let other: ledger::Charge = serde_json::from_value(json!({
+        "at": 3, "account":"one", "epoch":"epoch", "pool":"a", "usd":5.
+    }))
+    .unwrap();
+    let mut charges: Vec<_> = rows
+        .iter()
+        .filter(|(_, x)| x.at <= 3)
+        .map(|(_, x)| ("k", x))
+        .collect();
+    charges.push(("other", &other));
+    let (mut history, _) = cycles(vec![sample(1, 0., WEEK), sample(2, 1., WEEK)], &charges);
+    let c = &mut history[0];
+    c.apply_capacity(100.);
+    store
+        .save("ledgers", "active.one.epoch", c, None)
+        .await
+        .unwrap();
+    let (view, _) = View::for_pool(&store, "k", &pool, true, 4).await.unwrap();
+    let balance = view.balance(&store, "a", &pool, 25.).await.unwrap();
+    assert_eq!(balance.remaining_usd, Some(90.));
+    assert_eq!(balance.consumed_usd, 5.);
+    let fields = serde_json::to_value(&balance).unwrap();
+    assert_eq!(fields["priced_usd"], 6.);
+    assert_eq!(fields["pool_remaining_usd"], 90.);
+    assert_eq!(fields["pending_usd"], 4.);
+}
+
+#[tokio::test]
 async fn mixed_tick_is_unattributed_and_skipped_by_capacity_samples() {
     let store = policies().await;
     for (id, at, usd) in [
@@ -282,6 +382,22 @@ async fn mixed_tick_is_unattributed_and_skipped_by_capacity_samples() {
     assert_eq!(cycle.attributed["x"], 4.);
     assert_eq!(samples.len(), 1);
     assert_eq!((samples[0].at, samples[0].usd), (6, 100.));
+}
+
+#[test]
+fn capacity_blends_new_evidence_and_ignores_isolated_spikes() {
+    let now = 60 * DAY;
+    let mut history = vec![Sample { at: now, usd: 160. }; 8];
+    let initial = capacity(&history, now, 100.);
+    assert!((initial - 110.).abs() < 1e-8);
+    history[0].usd = 9000.;
+    assert!((capacity(&history, now, 100.) - initial).abs() < 1e-8);
+    history.extend(vec![Sample { at: now, usd: 160. }; 5]);
+    assert!((capacity(&history, now, 100.) - 160.).abs() < 1e-8);
+    let points = (0..20).map(|i| sample(i, i as f64, WEEK)).collect();
+    let (cycles, samples) = cycles(points, &[]);
+    assert_eq!(cycles[0].unattributed_external, 19.);
+    assert!(samples.is_empty());
 }
 
 #[test]

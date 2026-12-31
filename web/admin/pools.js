@@ -60,7 +60,8 @@ function poolsView() {
         if (a.reset_at_ms > Date.now()) el(meter, 'small', left(a.reset_at_ms) + '后重置')
         meter.title = '观测于 ' + date(a.observed_at_ms)
       }
-      el(line, 'small', '未归属 ' + pct(a.unattributed_external) + ' · 参考容量 ' + usd(a.capacity_usd))
+      el(line, 'small', '未归属 ' + pct(a.unattributed_external)
+        + (p.metering_mode === 'quota_percent' ? ' · 整周估值 ' : ' · 参考容量 ') + usd(a.capacity_usd))
       btn(line, '换号重置周期', () => modal('确认重置周期', form => {
         el(form, 'p', '确认已更换「' + a.name + '」的账号并开始新周期？')
         return () => {
@@ -86,7 +87,10 @@ function poolsView() {
       if (!m.enabled) pill(line, '已停用（不计份额）')
       if (m.is_owner) pill(line, '车主', 'info')
       const remaining = unlimited ? '不限额 · 近 7 天' : '余量 ' + usd(balance.remaining_usd) + ' · '
-      el(line, 'small', remaining + '已用 ' + usd(balance.consumed_usd), 'num')
+      const detail = p.metering_mode === 'quota_percent'
+        ? '额度折算已用 ' + usd(balance.consumed_usd) + (m.is_owner ? '' : ' · 周上限 ' + usd(balance.allocated_usd))
+        : '已用 ' + usd(balance.consumed_usd)
+      el(line, 'small', remaining + detail, 'num')
       if (unlimited || m.is_owner) continue
       const share = field(line, '份额 %', balance.share_percent, 'number')
       share.max = '100'

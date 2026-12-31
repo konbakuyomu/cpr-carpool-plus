@@ -309,6 +309,17 @@ function quota(parent, pool) {
     const fill = text('span', '', track)
     requestAnimationFrame(() => { fill.style.setProperty('--p', percent + '%') })
   }
+  if (pool.metering_mode === 'quota_percent' && remaining != null) {
+    const detail = (label, value) => {
+      const row = text('div', '', win, 'win-detail')
+      text('span', label, row)
+      text('span', value == null ? '待同步' : usd(value), row, 'num')
+    }
+    detail('我的周上限', pool.allocated_usd)
+    detail('本周请求计价', pool.priced_usd)
+    detail('额度折算已用', pool.consumed_usd)
+    if (pool.pending_usd > 0) detail('其中待对账', pool.pending_usd)
+  }
   if (remaining != null && pool.held_usd != null) {
     const row = text('div', '', win, 'win-detail win-holds')
     text('span', '我的临时预留', row)

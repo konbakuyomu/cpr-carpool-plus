@@ -175,6 +175,9 @@ pub struct Balance {
     pub remaining_usd: Option<f64>,
     pub allocated_usd: Option<f64>,
     pub consumed_usd: f64,
+    pub priced_usd: Option<f64>,
+    pub pending_usd: f64,
+    pub pool_remaining_usd: Option<f64>,
     pub held_usd: f64,
     #[serde(skip)]
     reserve: f64,
@@ -264,6 +267,8 @@ impl<'a> View<'a> {
     ) -> Result<Balance, PluginFault> {
         let mut capacity = 0.;
         let mut consumed = 0.;
+        let mut priced = Some(0.);
+        let mut pending_usd = 0.;
         let mut free = 0.;
         for (account, epoch) in &pool.account_epochs {
             let key = format!("active.{account}.{epoch}");
@@ -298,13 +303,34 @@ impl<'a> View<'a> {
                     .filter_map(|x| x.usd)
                     .sum::<f64>();
                 let used = cycle.as_ref().map_or(0., |c| c.used);
+                // The live journal supersedes this member's pending snapshot.
+                // Peers are known through the most recent reconciliation.
+                let peers = cycle
+                    .into_iter()
+                    .flat_map(|c| &c.pending_usd)
+                    .filter(|(member, _)| member.as_str() != self.member)
+                    .map(|(_, usd)| usd)
+                    .sum::<f64>();
+                pending_usd += pending;
+                priced = priced.and_then(|sum| {
+                    let settled = match cycle {
+                        Some(c) => c
+                            .priced_usd
+                            .as_ref()?
+                            .get(self.member)
+                            .copied()
+                            .unwrap_or_default(),
+                        None => 0.,
+                    };
+                    Some(sum + settled + pending)
+                });
                 let attributed = cycle
                     .as_ref()
                     .and_then(|c| c.attributed.get(self.member))
                     .copied()
                     .unwrap_or_default();
                 consumed += cap * attributed / 100. + pending;
-                free += (cap * (100. - used) / 100. - pending).max(0.);
+                free += (cap * (100. - used) / 100. - pending - peers).max(0.);
             } else {
                 consumed += costs.filter_map(|x| x.usd).sum::<f64>();
                 free += cap;
@@ -335,6 +361,14 @@ impl<'a> View<'a> {
             remaining_usd: remaining,
             allocated_usd: allocated,
             consumed_usd: consumed,
+            priced_usd: if matches!(pool.metering_mode, MeteringMode::QuotaPercent) {
+                priced
+            } else {
+                Some(consumed)
+            },
+            pending_usd,
+            pool_remaining_usd: matches!(pool.metering_mode, MeteringMode::QuotaPercent)
+                .then_some((free - pool_held).max(0.)),
             held_usd: held,
             reserve,
         })

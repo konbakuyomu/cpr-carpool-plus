@@ -62,6 +62,9 @@ async fn sample_capacity(
     now: i64,
 ) -> Result<f64, PluginFault> {
     let mut history = Vec::new();
+    // A seven-day scan can begin inside a three-tick sample. Preserve
+    // history until the first timestamp that we can actually reconstruct.
+    let replace_from = samples.first().map(|s| s.at);
     let mut days = BTreeMap::<i64, BTreeMap<i64, Sample>>::new();
     for sample in samples {
         days.entry(sample.at / DAY)
@@ -77,12 +80,17 @@ async fn sample_capacity(
                 epoch: epoch.into(),
                 values: BTreeMap::new(),
             });
-        if let Some(values) = days.remove(&day) {
+        if let Some(start) = replace_from
+            && day >= start / DAY
+        {
+            let previous = record.values.len();
             record
                 .values
-                .retain(|at, _| *at / DAY == day && *at < now - WEEK);
-            record.values.extend(values);
-            persist(store, "samples", &key, &record).await?;
+                .retain(|at, _| *at / DAY == day && *at < start);
+            record.values.extend(days.remove(&day).unwrap_or_default());
+            if previous != 0 || !record.values.is_empty() {
+                persist(store, "samples", &key, &record).await?;
+            }
         }
         history.extend(record.values.into_values());
     }
@@ -149,7 +157,7 @@ async fn update_account(
         let (mut ledgers, samples) = cycles(points, charges);
         let cap = sample_capacity(host, account, &epoch.epoch, samples, prior, now).await?;
         for cycle in &mut ledgers {
-            cycle.capacity = cap;
+            cycle.apply_capacity(cap);
             let key = format!(
                 "cycle.{}.{}.{}.{}",
                 account, epoch.epoch, w.key, cycle.reset

@@ -1196,6 +1196,30 @@ async fn failed_page_retries_from_checkpoint_without_double_spend() {
 }
 
 #[tokio::test]
+async fn reconciliation_preserves_samples_when_their_earlier_ticks_are_out_of_range() {
+    let mut host = Host::start().await;
+    let at = host.at - 6 * crate::ledger::DAY;
+    let mut values = json!({});
+    for t in at..at + 13 {
+        values[t.to_string()] = json!({"at":t,"usd":150.});
+    }
+    host.records.insert(
+        (
+            "samples".into(),
+            format!("one.{}", (at / crate::ledger::DAY).rem_euclid(60)),
+        ),
+        (json!({"epoch":"epoch","values":values}), 1),
+    );
+    host.records.insert(
+        ("ledgers".into(), "index".into()),
+        (json!({"members":["k"],"pools":["a"]}), 1),
+    );
+    host.call(Stage::Maintenance, json!({}), &[]).await;
+    let c = &host.records[&("ledgers".into(), "active.one.epoch".into())].0;
+    assert_eq!(c["capacity"], 150.);
+}
+
+#[tokio::test]
 async fn reconcile_quota_and_oauth_rotation() {
     let mut host = Host::start().await;
     let mut policy = pool("one");
@@ -1545,6 +1569,9 @@ async fn management_overview() {
     let balance = &members["k"]["pools"][0];
     assert_eq!(balance["remaining_percent"], 100.);
     assert_eq!(balance["remaining_usd"], 50.);
+    assert_eq!(balance["pool_remaining_usd"], 100.);
+    assert_eq!(balance["priced_usd"], 0.);
+    assert_eq!(balance["pending_usd"], 0.);
     assert_eq!(balance["pool_id"], "a");
     assert_eq!(members["k"]["pools"][1]["pool_name"], "乙");
     assert_eq!(members["k"]["pools"][1]["allocated_usd"], 25.);

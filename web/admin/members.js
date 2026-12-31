@@ -126,6 +126,23 @@ function poolBalance(tr, p) {
     return
   }
   const percent = p.remaining_percent
+  if (p.metering_mode === 'quota_percent') {
+    const headline = p.is_owner
+      ? '池余量 ' + usd(p.pool_remaining_usd ?? p.remaining_usd) + ' / 整周估值 ' + usd(p.capacity_usd)
+      : '可用 ' + usd(p.remaining_usd) + ' / 周上限 ' + usd(p.allocated_usd)
+    bar(amount, percent, headline + ' · ' + pct(percent), percent <= 0 ? 'over' : percent <= 20 ? 'warn' : '')
+    if (!p.is_owner) {
+      el(amount, 'small', '整周估值 ' + usd(p.capacity_usd) + ' × ' + pct(p.share_percent)
+        + (p.pool_remaining_usd == null ? '' : ' · 池余量 ' + usd(p.pool_remaining_usd)))
+    }
+    el(amount, 'small', (p.is_owner ? '本人' : '') + '请求计价 ' + (p.priced_usd == null ? '待同步' : usd(p.priced_usd))
+      + ' · 额度折算已用 ' + usd(p.consumed_usd))
+    const details = []
+    if (p.pending_usd > 0) details.push('已用含待对账 ' + usd(p.pending_usd))
+    if (p.held_usd > 0) details.push('临时预留 ' + usd(p.held_usd))
+    if (details.length) el(amount, 'small', details.join(' · '))
+    return
+  }
   const label = (p.is_owner ? '池余量 ' : '剩 ') + pct(percent) + ' · ' + usd(p.remaining_usd)
     + (p.is_owner ? '' : ' / ' + usd(p.allocated_usd)) + '（' + used + '）'
   bar(amount, percent, label, percent <= 0 ? 'over' : percent <= 20 ? 'warn' : '')

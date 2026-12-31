@@ -204,7 +204,6 @@ async fn receipt(
         }
         let mut row = management::balance_fields(&balance);
         row["weekly_used_percent"] = json!(weekly_used);
-        row["held_usd"] = json!(balance.held_usd);
         row["ledger_stale"] = json!(
             balance.allocated_usd.is_some() && last_reconcile.is_none_or(|t| t < now - 300_000)
         );
