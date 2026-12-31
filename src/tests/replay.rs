@@ -252,6 +252,40 @@ async fn nonzero_baseline_reports_existing_cost_without_assigning_unknown_quota(
 }
 
 #[tokio::test]
+async fn a_large_midweek_jump_cannot_be_assigned_to_a_small_local_request() {
+    let store = policies().await;
+    for (id, at, usd) in [("a", 2, 0.35), ("b", 3, 1.35), ("c", 4, 2.)] {
+        ledger::settle(
+            &store,
+            Completion {
+                at,
+                ..completed(id, Some(usd))
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let rows = ledger::recent(&store, "k", "p", 5).await.unwrap();
+    let charges: Vec<_> = rows.iter().map(|(id, x)| (id.as_str(), x)).collect();
+    let (mut history, _) = cycles(
+        vec![
+            sample(1, 8., WEEK),
+            sample(2, 16., WEEK),
+            sample(3, 18., WEEK),
+            sample(4, 19., WEEK),
+        ],
+        &charges,
+    );
+    let c = &mut history[0];
+    c.apply_capacity(200.);
+    assert!((c.attributed["a"] - 0.175).abs() < 1e-8);
+    assert!((c.attributed["b"] - 0.675).abs() < 1e-8);
+    assert_eq!(c.attributed["c"], 1.);
+    assert!((c.unattributed_external - 9.15).abs() < 1e-8);
+    assert_eq!(c.used, 19.);
+}
+
+#[tokio::test]
 async fn opening_partial_percent_charges_only_priced_usage_and_keeps_pool_limit() {
     let store = policies().await;
     let pool = store.get::<Pool>("pools", "a").await.unwrap().unwrap();

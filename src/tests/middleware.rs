@@ -1512,6 +1512,32 @@ async fn member_delete_checks_version_and_preserves_audit_names() {
 }
 
 #[tokio::test]
+async fn management_overview_shares_live_pending_costs_across_members() {
+    let mut host = Host::start().await;
+    host.records
+        .insert(("members".into(), "peer".into()), (member(), 1));
+    host.records.insert(
+        ("ledgers".into(), "index".into()),
+        (json!({"pools":["a","b","c"],"members":["k","peer"]}), 1),
+    );
+    let at = host.at;
+    let day = at / crate::ledger::DAY;
+    for (id, cost) in [("k", 3.), ("peer", 4.)] {
+        let key = format!("usage.{}.{id}.p.{}", id.len(), day.rem_euclid(9));
+        host.records.insert(("ledgers".into(), key),
+            (json!({"day":day,"entries":{"r":{"at":at,"account":"one","pool":"a","epoch":"epoch","usd":cost}}}), 1));
+    }
+    let req = json!({"request":{"method":"GET","path":"api/overview","query":""}});
+    assert_eq!(host.call(Stage::Management, req, &[]).await["status"], 200);
+    let body: Value = serde_json::from_slice(&host.response).unwrap();
+    for (id, cost) in [("k", 3.), ("peer", 4.)] {
+        let row = &body["member_balances"][id]["pools"][0];
+        assert_eq!(row["pool_remaining_usd"], 93.);
+        assert_eq!(row["remaining_usd"], 50. - cost);
+    }
+}
+
+#[tokio::test]
 async fn management_overview() {
     let mut host = Host::start().await;
     host.keys

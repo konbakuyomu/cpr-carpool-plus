@@ -199,6 +199,29 @@ fn pending_since(cycle: Option<&Cycle>, now: i64) -> i64 {
     })
 }
 
+/// Management already reads each member's journal for unpriced alerts. Reuse
+/// those reads and one set of cycle cutoffs and holds for every displayed row.
+#[derive(Default)]
+pub struct Overview {
+    pub cycles: BTreeMap<String, Option<Cycle>>,
+    pub holds: Holds,
+    pending: BTreeMap<String, f64>,
+}
+
+impl Overview {
+    pub fn collect(&mut self, view: &View<'_>) {
+        for (_, charge) in &view.usage {
+            let Some(usd) = charge.usd else { continue };
+            let key = format!("active.{}.{}", charge.account, charge.epoch);
+            if let Some(cycle) = self.cycles.get(&key)
+                && charge.at > pending_since(cycle.as_ref(), view.now)
+            {
+                *self.pending.entry(key).or_default() += usd;
+            }
+        }
+    }
+}
+
 impl<'a> View<'a> {
     pub async fn load(
         store: &impl PolicyStore,
@@ -265,6 +288,17 @@ impl<'a> View<'a> {
         pool: &Pool,
         share_percent: f64,
     ) -> Result<Balance, PluginFault> {
+        self.balance_at(store, id, pool, share_percent, None).await
+    }
+
+    pub async fn balance_at(
+        &self,
+        store: &impl PolicyStore,
+        id: &str,
+        pool: &Pool,
+        share_percent: f64,
+        overview: Option<&Overview>,
+    ) -> Result<Balance, PluginFault> {
         let mut capacity = 0.;
         let mut consumed = 0.;
         let mut priced = Some(0.);
@@ -273,7 +307,8 @@ impl<'a> View<'a> {
         for (account, epoch) in &pool.account_epochs {
             let key = format!("active.{account}.{epoch}");
             let loaded;
-            let current = match self.cycles.get(&key) {
+            let cycles = overview.map_or(&self.cycles, |state| &state.cycles);
+            let current = match cycles.get(&key) {
                 Some(cached) => cached.as_ref(),
                 None => {
                     loaded = store.get::<Cycle>("ledgers", &key).await?;
@@ -305,12 +340,17 @@ impl<'a> View<'a> {
                 let used = cycle.as_ref().map_or(0., |c| c.used);
                 // The live journal supersedes this member's pending snapshot.
                 // Peers are known through the most recent reconciliation.
-                let peers = cycle
-                    .into_iter()
-                    .flat_map(|c| &c.pending_usd)
-                    .filter(|(member, _)| member.as_str() != self.member)
-                    .map(|(_, usd)| usd)
-                    .sum::<f64>();
+                let pool_pending = if let Some(state) = overview {
+                    state.pending.get(&key).copied().unwrap_or_default()
+                } else {
+                    pending
+                        + cycle
+                            .into_iter()
+                            .flat_map(|c| &c.pending_usd)
+                            .filter(|(member, _)| member.as_str() != self.member)
+                            .map(|(_, usd)| usd)
+                            .sum::<f64>()
+                };
                 pending_usd += pending;
                 priced = priced.and_then(|sum| {
                     let settled = match cycle {
@@ -330,14 +370,14 @@ impl<'a> View<'a> {
                     .copied()
                     .unwrap_or_default();
                 consumed += cap * attributed / 100. + pending;
-                free += (cap * (100. - used) / 100. - pending - peers).max(0.);
+                free += (cap * (100. - used) / 100. - pool_pending).max(0.);
             } else {
                 consumed += costs.filter_map(|x| x.usd).sum::<f64>();
                 free += cap;
             }
         }
-        let active = self
-            .holds
+        let active = overview
+            .map_or(&self.holds, |state| &state.holds)
             .values()
             .filter(|h| h.expires > self.now && h.provider == self.provider);
         let held = active

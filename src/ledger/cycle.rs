@@ -18,11 +18,12 @@ pub struct Cycle {
     pub pending_usd: BTreeMap<String, f64>,
     // Only needed while replaying, before the capacity estimate is available.
     #[serde(skip)]
-    pub opening: Option<Opening>,
+    pub intervals: Vec<Interval>,
 }
 
 #[derive(Debug)]
-pub struct Opening {
+pub struct Interval {
+    opening: bool,
     delta: f64,
     costs: BTreeMap<String, f64>,
 }
@@ -30,13 +31,20 @@ pub struct Opening {
 impl Cycle {
     pub fn apply_capacity(&mut self, capacity: f64) {
         self.capacity = capacity;
-        let Some(Opening { delta, costs }) = self.opening.take() else {
-            return;
-        };
-        // The first visible jump can be a fraction of a full interval. Never
-        // bill its rounding gap to whoever happened to use the pool first.
-        let total = costs.values().sum::<f64>();
-        if capacity * delta / 100. > total {
+        // Opening ticks may be fractional. Later jumps with less than 60%
+        // local coverage can include substantial usage outside the gateway.
+        // Keep the entire jump in pool usage, but don't assign that gap.
+        for Interval {
+            opening,
+            delta,
+            costs,
+        } in self.intervals.drain(..)
+        {
+            let total = costs.values().sum::<f64>();
+            let expected = capacity * delta / 100.;
+            if expected <= total || (!opening && total >= 0.6 * expected) {
+                continue;
+            }
             let gap = delta - 100. * total / capacity;
             for (key, cost) in costs {
                 if let Some(share) = self.attributed.get_mut(&key) {
@@ -151,15 +159,14 @@ pub fn cycles(
         }
         let total: f64 = costs.values().sum();
         if total > 0. {
-            if opening {
-                c.opening = Some(Opening {
-                    delta,
-                    costs: costs.iter().map(|(&k, &v)| (k.to_owned(), v)).collect(),
-                });
-            }
-            for (key, cost) in costs {
+            for (&key, &cost) in &costs {
                 *c.attributed.entry(key.to_owned()).or_default() += delta * cost / total;
             }
+            c.intervals.push(Interval {
+                opening,
+                delta,
+                costs: costs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+            });
         } else {
             c.unattributed_external += delta;
             continue;

@@ -1,6 +1,6 @@
 use crate::{
     domain::{EdgeLineRegistry, MemberPolicy, MeteringMode, PolicyStore, Pool, metadata},
-    ledger::{Balance, DAY, Holds, View, cycle::Cycle, reconcile::Index},
+    ledger::{Balance, DAY, Holds, Overview, View, cycle::Cycle, reconcile::Index},
 };
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
@@ -404,6 +404,11 @@ async fn overview(host: &HostClient, index: &Index, now: i64) -> Result<Value, P
         .map(|k| (k["id"].as_str().unwrap(), k))
         .collect();
     let mut ledgers = json!({});
+    let mut snapshot = Overview::default();
+    snapshot.holds = host
+        .get::<Holds>("ledgers", "holds")
+        .await?
+        .unwrap_or_default();
     let mut pools = BTreeMap::new();
     let mut stats = json!({});
     let mut resets = BTreeMap::new();
@@ -441,6 +446,9 @@ async fn overview(host: &HostClient, index: &Index, now: i64) -> Result<Value, P
                 "capacity_usd":capacity,"unattributed_external":cycle.map(|c|c.unattributed_external),"epoch":epoch
             }));
             ledgers[account] = json!(current);
+            snapshot
+                .cycles
+                .insert(format!("active.{account}.{epoch}"), current);
         }
         resets.insert(id, reset);
         stats[id] = json!({
@@ -451,14 +459,38 @@ async fn overview(host: &HostClient, index: &Index, now: i64) -> Result<Value, P
         });
         pools.insert(id, pool);
     }
-    let mut balances = json!({});
-    let mut pending = 0;
-    let mut unpriced_alerts = vec![];
-    let mut deleted = 0;
+    let mut members = BTreeMap::new();
+    let mut views = BTreeMap::new();
     for id in &index.members {
         let Some(member) = host.get::<MemberPolicy>("members", id).await? else {
             continue;
         };
+        for allocation in member.effective_allocations() {
+            let pool = pools
+                .get(&allocation.pool_id)
+                .ok_or_else(|| PluginFault::new(ErrorCode::InvalidInput, "未找到成员拼车池"))?;
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                views.entry((id, &pool.provider_id))
+            {
+                let (view, _) = View::load(
+                    host,
+                    id,
+                    &pool.provider_id,
+                    member.effective_is_owner(),
+                    now,
+                )
+                .await?;
+                snapshot.collect(&view);
+                slot.insert(view);
+            }
+        }
+        members.insert(id, member);
+    }
+    let mut balances = json!({});
+    let mut pending = 0;
+    let mut unpriced_alerts = vec![];
+    let mut deleted = 0;
+    for (id, member) in members {
         let mut seen = BTreeSet::new();
         let live = live_keys.get(id.as_str());
         if live.is_none() {
@@ -471,9 +503,15 @@ async fn overview(host: &HostClient, index: &Index, now: i64) -> Result<Value, P
             let pool = pools
                 .get(pool_id)
                 .ok_or_else(|| PluginFault::new(ErrorCode::InvalidInput, "未找到成员拼车池"))?;
-            let (view, _) = View::load(host, id, &pool.provider_id, is_owner, now).await?;
+            let view = &views[&(id, &pool.provider_id)];
             let balance = view
-                .balance(host, pool_id, pool, allocation.share_percent)
+                .balance_at(
+                    host,
+                    pool_id,
+                    pool,
+                    allocation.share_percent,
+                    Some(&snapshot),
+                )
                 .await?;
             let mut row = balance_fields(&balance);
             let stat = &mut stats[pool_id];
@@ -537,12 +575,8 @@ async fn overview(host: &HostClient, index: &Index, now: i64) -> Result<Value, P
         .iter()
         .filter(|k| balances.get(k["id"].as_str().unwrap()).is_none())
         .collect();
-    let holds = host
-        .get::<Holds>("ledgers", "holds")
-        .await?
-        .unwrap_or_default();
     Ok(json!({
-        "ledgers":ledgers,"holds":holds.len(),"pools":index.pools.len(),"members":index.members.len(),
+        "ledgers":ledgers,"holds":snapshot.holds.len(),"pools":index.pools.len(),"members":index.members.len(),
         "pool_stats":stats,"member_balances":balances,"unbound_groups":unbound,"unmanaged_keys":unmanaged,
         "unpriced_alerts":unpriced_alerts,
         "alerts":{"billing_pending_count":pending,"deleted_member_count":deleted,
