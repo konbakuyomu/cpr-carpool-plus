@@ -77,9 +77,8 @@ function poolsView() {
     const unlimited = p.metering_mode === 'unlimited'
     const text = unlimited ? '不限额' : '普通成员 ' + pct(total) + (p.has_owner ? ' · 车主兜底' : '')
     pill(summary, text, total > 100 ? 'over' : 'num')
-    for (const [key,m] of entries(data.members)) {
+    for (const [key,m] of currentMembers()) {
       const host = data.overview.member_balances[key]
-      if (!host.host_exists) continue
       const balance = host.pools.find(pool => pool.pool_id === id)
       if (!balance) continue
       const line = row(card)

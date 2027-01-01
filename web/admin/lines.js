@@ -83,8 +83,7 @@ function linesView() {
   }
   el(panel, 'h2', '成员 × 全线路')
   const body = grid(panel, ['成员', ...lines.map(([,line]) => line.display_name)])
-  for (const [id,m] of entries(data.members)) {
-    if (data.overview.member_balances[id].host_exists === false) continue
+  for (const [id,m] of currentMembers()) {
     const tr = el(body, 'tr')
     el(tr, 'td', m.display_name)
     for (const [key] of lines) {

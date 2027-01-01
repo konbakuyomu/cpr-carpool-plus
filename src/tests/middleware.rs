@@ -1538,6 +1538,53 @@ async fn management_overview_shares_live_pending_costs_across_members() {
 }
 
 #[tokio::test]
+async fn deleted_key_keeps_recent_history_out_of_its_namesakes_balance_and_alerts() {
+    let mut host = Host::start().await;
+    host.records
+        .insert(("members".into(), "old".into()), (member(), 1));
+    host.records.insert(
+        ("ledgers".into(), "index".into()),
+        (json!({"pools":["a","b","c"],"members":["k","old"]}), 1),
+    );
+    let at = host.at;
+    let day = at / crate::ledger::DAY;
+    let key = format!("usage.3.old.p.{}", day.rem_euclid(9));
+    host.records.insert(
+        ("ledgers".into(), key),
+        (json!({"day":day,"entries":{
+            "paid":{"at":at,"account":"one","pool":"a","epoch":"epoch","usd":4.25},
+            "missing":{"at":at,"account":"one","pool":"a","epoch":"epoch","usd":null,"model":"custom"},
+            "other":{"at":at,"account":"two","pool":"b","epoch":"prior","usd":2.},
+            "expired":{"at":at-crate::ledger::WEEK,"account":"one","pool":"a","epoch":"epoch","usd":8.}
+        }}), 1),
+    );
+    let before = host.records.clone();
+    let req = json!({"request":{"method":"GET","path":"api/overview","query":""}});
+    assert_eq!(host.call(Stage::Management, req, &[]).await["status"], 200);
+    let body: Value = serde_json::from_slice(&host.response).unwrap();
+    let old = &body["member_balances"]["old"];
+    let new = &body["member_balances"]["k"];
+    assert_eq!(old["display_name"], new["display_name"]);
+    assert_eq!(old["host_exists"], false);
+    assert_eq!(body["alerts"]["deleted_member_count"], 1);
+    assert_eq!(body["alerts"]["billing_pending_count"], 0);
+    assert_eq!(body["unpriced_alerts"], json!([]));
+    assert_eq!(body["pool_stats"]["a"]["allocated_share_percent"], 50.);
+    assert_eq!(new["unpriced_count"], 0);
+    assert_eq!(new["pools"][0]["remaining_usd"], 50.);
+    assert!(new["pools"][0].get("recent_usage").is_none());
+    assert_eq!(old["unpriced_count"], 1);
+    let history = &old["pools"][0]["recent_usage"];
+    assert_eq!(history["count"], 2);
+    assert_eq!(history["priced_usd"], 4.25);
+    assert_eq!(history["last_at_ms"], at);
+    assert_eq!(history["unpriced"][0]["sample_request_id"], "missing");
+    assert_eq!(old["pools"][1]["recent_usage"]["priced_usd"], 2.);
+    assert_eq!(old["pools"][2]["recent_usage"]["count"], 0);
+    assert_eq!(host.records, before);
+}
+
+#[tokio::test]
 async fn management_overview() {
     let mut host = Host::start().await;
     host.keys

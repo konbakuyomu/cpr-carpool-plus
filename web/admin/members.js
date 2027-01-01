@@ -112,6 +112,41 @@ function pendingDialog() {
   })
 }
 
+// The policy and overview requests can finish on opposite sides of a key change.
+function currentMembers() {
+  return entries(data.members).filter(([id]) => data.overview.member_balances[id]?.host_exists)
+}
+
+function deletedMembersDialog() {
+  modal('已删除 · 近 7 天用量', form => {
+    el(form, 'p', '这些密钥已在 CPR 删除，不再占用成员份额。同名新密钥单独计量。')
+    for (const [id, member] of entries(data.overview.member_balances)) {
+      if (member.host_exists !== false) continue
+      const card = el(form, 'article')
+      const title = el(card, 'header')
+      el(title, 'h3', member.display_name, 'grow')
+      el(title, 'small', '成员 ID · …' + id.slice(-8), 'num')
+      if (!member.pools.length) el(card, 'small', '未分配拼车池')
+      for (const p of member.pools) {
+        const line = row(card)
+        pill(line, p.provider_id, 'info')
+        el(line, 'strong', p.pool_name, 'grow')
+        const usage = p.recent_usage
+        if (!usage?.count) {
+          el(line, 'small', usage ? '近 7 天无记录' : '暂无用量数据')
+          continue
+        }
+        el(line, 'span', usage.count + ' 次请求 · 已计价 ' + usd(usage.priced_usd), 'num')
+        el(card, 'small', '最近请求 ' + date(usage.last_at_ms))
+        for (const item of usage.unpriced) {
+          el(card, 'small', '未计价 ' + item.count + ' 次 · ' + (item.model ?? '未知模型')
+            + ' · ' + date(item.last_at_ms) + ' · 示例请求 ' + item.sample_request_id, 'warn')
+        }
+      }
+    }
+  })
+}
+
 function poolBalance(tr, p) {
   const unlimited = p.metering_mode === 'unlimited'
   const share = p.is_owner ? '车主 · 不限' : unlimited ? '不限额' : pct(p.share_percent)
@@ -160,10 +195,12 @@ function membersView() {
     const strip = el(panel, 'div', null, 'row alerts')
     for (const [count, label, action] of [
       [alerts.billing_pending_count, '未计价', pendingDialog],
-      [alerts.deleted_member_count, '已删成员', () => reveal('.deleted')],
       [alerts.unmanaged_key_count, '待配置', () => reveal('.unmanaged')],
       [alerts.unbound_group_count, '待纳管分组', () => switchTab(1)]
     ]) if (count > 0) btn(strip, label + ' · ' + count, action, 'quiet warn')
+    if (alerts.deleted_member_count > 0) {
+      btn(strip, '已删除 · ' + alerts.deleted_member_count, deletedMembersDialog, 'quiet')
+    }
   }
   const search = el(panel, 'input')
   search.type = 'search'
@@ -187,9 +224,7 @@ function membersView() {
       el(tr, 'td', '—')
       pill(el(tr, 'td'), key.enabled ? 'CPR 已启用' : 'CPR 已停用', key.enabled ? 'good' : '')
     }
-    const configured = entries(data.members).sort(([a],[b]) =>
-      Number(member_balances[b].host_exists) - Number(member_balances[a].host_exists))
-    for (const [id,m] of configured) {
+    for (const [id,m] of currentMembers()) {
       const host = member_balances[id]
       if (![m.display_name, host.host_name, ...host.pools.map(p => p.pool_name)].some(matches)) continue
       const count = host.pools.length || 1
@@ -217,13 +252,8 @@ function membersView() {
       }
       const status = el(tr, 'td')
       status.rowSpan = count
-      if (!host.host_exists) {
-        tr.classList.add('deleted')
-        pill(status, '已在 CPR 删除', 'error')
-      } else {
-        pill(status, m.enabled ? '启用' : '禁用', m.enabled ? 'good' : '')
-        if (!host.host_enabled) pill(status, 'CPR 已停用')
-      }
+      pill(status, m.enabled ? '启用' : '禁用', m.enabled ? 'good' : '')
+      if (!host.host_enabled) pill(status, 'CPR 已停用')
       if (host.unpriced_count > 0) btn(status, '未计价 · ' + host.unpriced_count, pendingDialog, 'pill warn')
     }
     if (!body.children.length) el(el(body, 'tr'), 'td', '暂无匹配成员').colSpan = 5

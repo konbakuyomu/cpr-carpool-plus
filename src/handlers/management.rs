@@ -516,12 +516,22 @@ async fn overview(host: &HostClient, index: &Index, now: i64) -> Result<Value, P
             let mut row = balance_fields(&balance);
             let stat = &mut stats[pool_id];
             let mut unpriced = BTreeMap::new();
+            let mut recent_count = 0usize;
+            let mut recent_priced = 0.;
+            let mut last_at = None;
             for (request_id, charge) in &view.usage {
-                if charge.usd.is_none()
-                    && charge.pool == *pool_id
-                    && pool.account_epochs.get(&charge.account) == Some(&charge.epoch)
-                    && seen.insert((&pool.provider_id, request_id.clone()))
-                {
+                if (live.is_some() && charge.usd.is_some()) || charge.pool != *pool_id {
+                    continue;
+                }
+                if live.is_none() {
+                    // Keep history across quota resets and account changes within this pool.
+                    recent_count += 1;
+                    recent_priced += charge.usd.unwrap_or_default();
+                    last_at = last_at.max(Some(charge.at));
+                } else if pool.account_epochs.get(&charge.account) != Some(&charge.epoch) {
+                    continue;
+                }
+                if charge.usd.is_none() && seen.insert((&pool.provider_id, request_id.clone())) {
                     let (count, last, sample) = unpriced
                         .entry(&charge.model)
                         .or_insert((0usize, charge.at, request_id));
@@ -532,12 +542,21 @@ async fn overview(host: &HostClient, index: &Index, now: i64) -> Result<Value, P
                     }
                 }
             }
+            let mut pool_alerts = vec![];
             for (model, (count, last, sample)) in unpriced {
-                unpriced_alerts.push(json!({
+                pool_alerts.push(json!({
                     "member_id":id,"member_name":member.display_name,
                     "pool_id":pool_id,"pool_name":stat["display_name"],"model":model,
                     "count":count,"last_at_ms":last,"sample_request_id":sample
                 }));
+            }
+            if live.is_some() {
+                unpriced_alerts.extend(pool_alerts);
+            } else {
+                row["recent_usage"] = json!({
+                    "count":recent_count, "priced_usd":recent_priced,
+                    "last_at_ms":last_at, "unpriced":pool_alerts
+                });
             }
             row["pool_id"] = json!(pool_id);
             row["pool_name"] = stat["display_name"].clone();
@@ -564,7 +583,9 @@ async fn overview(host: &HostClient, index: &Index, now: i64) -> Result<Value, P
                 }
             }
         }
-        pending += seen.len();
+        if live.is_some() {
+            pending += seen.len();
+        }
         balances[id] = json!({"display_name":member.display_name,"pools":rows,"unpriced_count":seen.len(),
             "host_exists":live.is_some(),"host_name":live.map(|k|&k["name"]),
             "host_enabled":live.map(|k|&k["enabled"]),"host_groups":live.map(|k|&k["groups"])

@@ -11,13 +11,14 @@ const receipt = {
   lines: { edge: { name: '加速线', public_base_url: 'https://edge.example', expires_at_ms: Date.now() + 60000 } }
 }
 
-// Run the page entry point and capture only what a user can launch or copy.
-async function openPage(models, options = {}) {
+function testDocument() {
   const nodes = new Map()
   function element(tag) {
     const children = []
     const node = {
       tag, dataset: {}, style: { setProperty(){} },
+      children, get firstElementChild(){ return children[0] }, get parentElement(){ return this.parent },
+      setAttribute(key, value){ this[key] = String(value) }, showModal(){ this.open = true },
       classList: { add(){}, remove(){}, toggle(){}, contains(){ return false } },
       append: child => {children.push(child);child.parent=node}, prepend: child => {children.unshift(child); child.parent=node},
       replaceChildren(){ children.length = 0 }, focus(){}, scrollIntoView(){}, remove(){ this.parent?.detach(this) },
@@ -31,6 +32,12 @@ async function openPage(models, options = {}) {
     if (!nodes.has(id)) nodes.set(id, element(id))
     return nodes.get(id)
   }
+  return { get, element }
+}
+
+// Run the page entry point and capture only what a user can launch or copy.
+async function openPage(models, options = {}) {
+  const { get, element } = testDocument()
   const page = get('receipt')
   const window = { location: {}, addEventListener(){} }
   let copied
@@ -118,6 +125,51 @@ test('receipt distinguishes upstream quota, member budget and temporary holds', 
   const unlimited = await open({ pool_name:'Other', metering_mode:'unlimited', remaining_usd:null })
   assert.match(unlimited.labels(), /不限/)
   assert.doesNotMatch(unlimited.labels(), /官方周额度|临时预留|undefined|NaN/)
+})
+
+test('admin separates a deleted key from its namesake even during search', async () => {
+  const { get, element } = testDocument()
+  const policy = { display_name:'Same', enabled:true, fast_policy:{mode:'disabled'}, line_grants:{} }
+  const pool = { pool_name:'Old pool', provider_id:'p', metering_mode:'unlimited', consumed_usd:9,
+    recent_usage:{ count:3, priced_usd:9, last_at_ms:1234,
+      unpriced:[{ model:'old-model', count:1, last_at_ms:1234, sample_request_id:'old-request' }] } }
+  const live = { host_exists:true, host_enabled:true, pools:[] }
+  const fixture = {
+    members:{ old:policy, current:policy, paused:{ ...policy, display_name:'Paused', enabled:false } },
+    overview:{ alerts:{deleted_member_count:1, billing_pending_count:0}, unmanaged_keys:[],
+      unbound_groups:[], unpriced_alerts:[], member_balances:{
+        old:{ display_name:'Same', host_exists:false, unpriced_count:1, pools:[pool] },
+        current:live, paused:{ ...live, host_enabled:false }
+      } }
+  }
+  const ctx = vm.createContext({ window:{}, document:{querySelector:get, createElement:element}, fixture })
+  for (const file of ['core','members']) {
+    vm.runInContext(readFileSync(new URL('../web/admin/' + file + '.js', import.meta.url),'utf8'),ctx)
+  }
+  vm.runInContext('data = fixture; membersView()',ctx)
+  const panel = get('#panel')
+  const labels = node => node.all().map(n => n.textContent).filter(Boolean).join(' ')
+  assert.equal(panel.all().filter(n => n.textContent === '▸ Same').length, 1)
+  assert.match(labels(panel), /Paused.*禁用.*CPR 已停用/)
+  assert.doesNotMatch(labels(panel), /Old pool|未计价|已在 CPR 删除/)
+  const search = panel.querySelector('input')
+  search.value = 'Old pool'
+  search.oninput()
+  assert.match(labels(panel), /暂无匹配成员/)
+  await panel.all().find(n => n.textContent === '已删除 · 1').onclick({stopPropagation(){}})
+  const dialog = get('dialog form')
+  assert.equal(get('dialog').open, true)
+  assert.match(labels(dialog), /Same.*Old pool.*\$9\.00.*old-model.*old-request/)
+  assert.doesNotMatch(labels(dialog), /保存|移除|当前余量|Fast|授权|Paused|undefined|NaN/)
+  assert.equal(search.value, 'Old pool')
+  // A policy added between the overview and members requests has no host facts yet.
+  fixture.members.later = { ...policy, display_name:'Later' }
+  delete fixture.overview.member_balances.old
+  fixture.overview.alerts.deleted_member_count = 0
+  panel.replaceChildren()
+  vm.runInContext("state.memberSearch = ''; membersView()",ctx)
+  assert.equal(panel.all().filter(n => n.textContent === '▸ Same').length, 1)
+  assert.doesNotMatch(labels(panel), /已删除|Later/)
 })
 
 test('admin distinguishes pool capacity, shared remainder and member budget', () => {
